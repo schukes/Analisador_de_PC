@@ -137,6 +137,8 @@ $unidades = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-
     sistemaArquivos = Txt $_.FileSystem
     totalGB = [math]::Round($_.Size / 1GB, 1)
     livreGB = [math]::Round($_.FreeSpace / 1GB, 1)
+    totalBytes = [double]$_.Size
+    livreBytes = [double]$_.FreeSpace
   }
 })
 $planoEnergia = $null

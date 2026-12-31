@@ -1,26 +1,55 @@
 # Metricas extras ao vivo - SOMENTE LEITURA. Retorna JSON.
-# GPU: contadores de desempenho. Rede: bytes acumulados dos adaptadores.
+# GPU: contadores de desempenho, metodo do Gerenciador de Tarefas
+# (soma por motor de cada placa e vale o motor mais usado).
+# Rede: bytes acumulados so dos adaptadores fisicos ativos.
 # Temperatura: zona termica ACPI, somente se a leitura real funcionar.
 # Midia: sessao de midia do Windows (SMTC/WinRT), somente leitura:
 # titulo, artista, aplicativo e estado (tocando/pausado) do que esta
-# reproduzindo agora. Sem capa (evita imagem/base64 pesado a cada 5 s).
+# reproduzindo agora. Sem capa (evita imagem/base64 pesado a cada 10 s).
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# GPU (v2.0.1): antes somava todos os processos do motor 3D de todas
+# as placas numa amostra unica - com placa dedicada + integrada isso
+# dobrava e cravava em 100. Agora: duas amostras de 1 s (a primeira de
+# um contador de uso nao vale), soma por motor de cada placa e vale o
+# motor mais usado, como o Gerenciador de Tarefas mostra.
 $gpuPct = $null
 try {
-  $amostras = (Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage' -ErrorAction Stop).CounterSamples
-  if ($amostras) {
-    $soma = ($amostras | Measure-Object CookedValue -Sum).Sum
-    $gpuPct = [math]::Min(100, [math]::Round($soma))
+  $leituras = Get-Counter '\GPU Engine(*)\Utilization Percentage' -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop
+  $ultima = @($leituras)[-1].CounterSamples
+  $porMotor = @{}
+  foreach ($amostra in $ultima) {
+    if ($amostra.InstanceName -match 'luid_(.+?)_phys_\d+_eng_\d+_engtype_(.+)$') {
+      $chave = $Matches[1] + '|' + $Matches[2]
+      if (-not $porMotor.ContainsKey($chave)) { $porMotor[$chave] = 0.0 }
+      $porMotor[$chave] += [double]$amostra.CookedValue
+    }
+  }
+  if ($porMotor.Count) {
+    $gpuPct = [math]::Min(100, [math]::Round(($porMotor.Values | Measure-Object -Maximum).Maximum))
   }
 } catch { $gpuPct = $null }
 
+# Rede (v2.0.1): antes somava TODOS os adaptadores, incluindo virtuais
+# (VPN, maquina virtual, Bluetooth), contando o mesmo trafego duas
+# vezes. Agora so adaptadores fisicos ativos; sem nenhum, cai para os
+# ativos nao-loopback. A velocidade e a media do intervalo entre
+# coletas (~10 s), calculada no programa pelo tempo real decorrido.
 $redeRecebido = $null; $redeEnviado = $null
 try {
-  $stats = Get-NetAdapterStatistics -ErrorAction Stop
-  $redeRecebido = [double](($stats | Measure-Object ReceivedBytes -Sum).Sum)
-  $redeEnviado  = [double](($stats | Measure-Object SentBytes -Sum).Sum)
+  $adaptadores = @(Get-NetAdapter -Physical -ErrorAction Stop |
+    Where-Object { $_.Status -eq 'Up' })
+  if (-not $adaptadores.Count) {
+    $adaptadores = @(Get-NetAdapter -ErrorAction Stop |
+      Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback' })
+  }
+  $stats = @($adaptadores | ForEach-Object {
+    Get-NetAdapterStatistics -Name $_.Name -ErrorAction SilentlyContinue })
+  if ($stats.Count) {
+    $redeRecebido = [double](($stats | Measure-Object ReceivedBytes -Sum).Sum)
+    $redeEnviado  = [double](($stats | Measure-Object SentBytes -Sum).Sum)
+  }
 } catch { }
 
 $tempCpu = $null

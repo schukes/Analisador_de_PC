@@ -1,18 +1,35 @@
 'use strict';
 const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, session, screen } = require('electron');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { criarMedidorCpu } = require('./cpu-uso');
+const { validarLeituraCpuWindows, criarSuavizadorCpuWindows } = require('./cpu-windows');
+const { criarMediana, criarMediaMovel } = require('./suavizacao');
 
 let win = null;
 let bandeja = null;
 let saindo = false;
 let timerMetricas = null;
 let timerExtra = null;
-let cpusAnteriores = null;
+const medidorCpu = criarMedidorCpu({ janelaMs: 3000 });
+// Suavização das outras métricas ao vivo (v2.0.1): RAM e temperatura
+// por mediana de poucas amostras; GPU por média móvel. Tira o tremido
+// da amostragem sem mascarar mudança de verdade.
+const ramMediana = criarMediana(5);
+const gpuMediaMovel = criarMediaMovel(0.6);
+const tempMediana = criarMediana(3);
 let redeAnterior = null;
+// v2.0.2: uso de CPU no Windows vem do contador PercentProcessorUtility
+// (o mesmo do Gerenciador de Tarefas), lido por um PowerShell
+// persistente. Os tempos brutos de os.cpus() distorciam com nucleo
+// estacionado/turbo no Ryzen (89% mostrado em uso leve real de ~28%).
+let coletorCpu = null;
+let leituraCpuWindows = null; // { quando, media, porNucleo }
+let reiniciosColetorCpu = 0;
+const suavizadorCpu = criarSuavizadorCpuWindows();
 let extraRodando = false;
 let timerSalvarLimites = null;
 
@@ -103,37 +120,104 @@ function executarPowerShell(nome, opcoes = {}) {
 
 /* ===== Métricas ao vivo ===== */
 function usoCpu() {
-  const cpus = os.cpus();
-  const agora = cpus.map((c) => {
-    const t = c.times;
-    return { total: t.user + t.nice + t.sys + t.idle + t.irq, ocioso: t.idle };
-  });
-  let porNucleo = agora.map(() => 0);
-  if (cpusAnteriores && cpusAnteriores.length === agora.length) {
-    porNucleo = agora.map((a, i) => {
-      const dTotal = a.total - cpusAnteriores[i].total;
-      const dOcioso = a.ocioso - cpusAnteriores[i].ocioso;
-      if (dTotal <= 0) return 0;
-      return Math.max(0, Math.min(100, Math.round(100 * (1 - dOcioso / dTotal))));
-    });
+  // Fonte principal no Windows: contador do Gerenciador de Tarefas,
+  // se a leitura estiver fresca (coletor a cada ~1 s).
+  if (leituraCpuWindows && Date.now() - leituraCpuWindows.quando <= 6000) {
+    return { media: leituraCpuWindows.media, porNucleo: leituraCpuWindows.porNucleo };
   }
-  cpusAnteriores = agora;
-  const media = porNucleo.length
-    ? Math.round(porNucleo.reduce((s, v) => s + v, 0) / porNucleo.length)
-    : 0;
-  return { media, porNucleo };
+  // Reserva (fora do Windows ou coletor indisponivel): tempos de
+  // os.cpus() pelo tempo real decorrido numa janela de ~3 s.
+  const medido = medidorCpu.registrar(os.cpus(), Date.now());
+  if (medido) return medido;
+  const quantos = os.cpus().length;
+  return { media: 0, porNucleo: Array.from({ length: quantos }, () => 0) };
+}
+
+function iniciarColetorCpu() {
+  if (process.platform !== 'win32' || coletorCpu) return;
+  let conteudo;
+  try { conteudo = lerScript('cpu-coletor.ps1'); } catch { return; }
+  const codificado = codificarScript(conteudo);
+  if (codificado.length > 30000) return;
+  let filho;
+  try {
+    filho = spawn('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-EncodedCommand', codificado],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch { return; }
+  coletorCpu = filho;
+  let resto = '';
+  filho.stdout.setEncoding('utf8');
+  filho.stdout.on('data', (trecho) => {
+    resto += trecho;
+    let corte;
+    while ((corte = resto.indexOf('\n')) >= 0) {
+      const linha = resto.slice(0, corte).trim();
+      resto = resto.slice(corte + 1);
+      if (!linha) continue;
+      let bruto;
+      try { bruto = JSON.parse(linha); } catch { continue; }
+      const leitura = validarLeituraCpuWindows(bruto, os.cpus().length);
+      if (!leitura) continue;
+      const suave = suavizadorCpu.registrar(leitura);
+      if (suave) {
+        leituraCpuWindows = {
+          quando: Date.now(), ...suave,
+          memoriaDisponivelBytes: leitura.memoriaDisponivelBytes,
+        };
+      }
+      reiniciosColetorCpu = 0;
+    }
+    if (resto.length > 65536) resto = '';
+  });
+  filho.on('error', () => {});
+  filho.on('exit', () => {
+    if (coletorCpu === filho) coletorCpu = null;
+    leituraCpuWindows = null;
+    suavizadorCpu.reiniciar();
+    // Reinicia poucas vezes; se o coletor nao vingar, fica a reserva.
+    if (!saindo && reiniciosColetorCpu < 5) {
+      reiniciosColetorCpu += 1;
+      setTimeout(iniciarColetorCpu, 3000 * reiniciosColetorCpu);
+    }
+  });
+}
+
+function pararColetorCpu() {
+  if (coletorCpu) {
+    const filho = coletorCpu;
+    coletorCpu = null;
+    try { filho.kill(); } catch {}
+  }
+  leituraCpuWindows = null;
 }
 
 function metricas() {
   const total = os.totalmem();
-  const livre = os.freemem();
+  // os.freemem() no Windows é a memória DISPONÍVEL (livre + cache que o
+  // Windows libera na hora), igual ao "em uso" do Gerenciador de Tarefas:
+  // cache não conta como uso. A mediana de 5 amostras de 1 s tira a
+  // oscilação pequena da amostragem sem esconder mudança real.
+  // v2.0.2: disponivel pelo contador do Windows (o mesmo do
+  // Gerenciador) quando o coletor esta fresco; a fonte anterior
+  // contava ~2 GB a mais no PC real. Reserva: os.freemem().
+  const disponivelContador = (leituraCpuWindows
+    && Date.now() - leituraCpuWindows.quando <= 6000
+    && Number.isFinite(leituraCpuWindows.memoriaDisponivelBytes)
+    && leituraCpuWindows.memoriaDisponivelBytes > 0
+    && leituraCpuWindows.memoriaDisponivelBytes <= total)
+    ? leituraCpuWindows.memoriaDisponivelBytes : null;
+  const usadaBruta = Math.max(0,
+    total - (disponivelContador !== null ? disponivelContador : os.freemem()));
+  const usada = ramMediana.registrar(usadaBruta) ?? usadaBruta;
   const cpu = usoCpu();
   return {
     cpu: cpu.media,
     nucleos: cpu.porNucleo,
     ramTotalGB: +(total / 1073741824).toFixed(1),
-    ramUsadaGB: +((total - livre) / 1073741824).toFixed(1),
-    ramPct: total > 0 ? Math.round(100 * (1 - livre / total)) : 0,
+    ramUsadaGB: +(usada / 1073741824).toFixed(1),
+    ramPct: total > 0 ? Math.round(100 * usada / total) : 0,
     uptimeHoras: +(os.uptime() / 3600).toFixed(1),
   };
 }
@@ -176,9 +260,15 @@ async function metricasExtra() {
       artista: textoMidia(midiaBruta.artista),
       aplicativo: textoMidia(midiaBruta.aplicativo),
     };
+    // GPU: média móvel sobre o valor já agrupado por motor no script
+    // (método do Gerenciador). Temperatura: mediana de 3 leituras.
+    const gpuSuave = (m.gpuPct != null && Number.isFinite(gpu))
+      ? gpuMediaMovel.registrar(Math.max(0, Math.min(100, gpu))) : null;
+    const tempSuave = (m.temperaturaCpuC != null && Number.isFinite(temp))
+      ? tempMediana.registrar(temp) : null;
     win.webContents.send('metricas-extra', {
-      gpuPct: (m.gpuPct != null && Number.isFinite(gpu)) ? Math.max(0, Math.min(100, gpu)) : null,
-      temperaturaCpuC: (m.temperaturaCpuC != null && Number.isFinite(temp)) ? temp : null,
+      gpuPct: gpuSuave === null ? null : Math.round(gpuSuave),
+      temperaturaCpuC: tempSuave === null ? null : +tempSuave.toFixed(1),
       downloadMbps, uploadMbps, midia,
     });
   } finally {
@@ -352,7 +442,7 @@ function criarBandeja() {
     bandeja.setToolTip('Analisador de PC');
     bandeja.setContextMenu(Menu.buildFromTemplate([
       { label: 'Mostrar painel', click: mostrarJanela },
-      { label: 'Tela cheia (segunda tela)', click: () => { mostrarJanela(); if (win) win.setFullScreen(true); } },
+      { label: 'Tela cheia', click: () => { mostrarJanela(); if (win) win.setFullScreen(true); } },
       { type: 'separator' },
       { label: 'Sair', click: () => { saindo = true; app.quit(); } },
     ]));
@@ -435,7 +525,7 @@ function criarJanela() {
       nodeIntegration: false,
       sandbox: true,
       webviewTag: false,
-      // Painel da segunda tela: timers e relógio não podem dormir sem foco.
+      // Painel em tempo real: timers e relógio não podem dormir sem foco.
       backgroundThrottling: false,
     },
   });
@@ -450,7 +540,7 @@ function criarJanela() {
 
   // Menu de contexto padrão nos campos de texto (colar/copiar/recortar).
   // O Electron não traz esse menu pronto: sem isto, o botão direito nas
-  // notas/buscas não faz nada — foi o comportamento relatado em teste real.
+  // notas/buscas não faz nada — foi o que o Tiago relatou.
   win.webContents.on('context-menu', (_evento, params) => {
     const menu = montarMenuContexto(params);
     if (menu) menu.popup({ window: win });
@@ -479,7 +569,8 @@ function criarJanela() {
   win.on('leave-full-screen', guardarLimites);
 
   win.webContents.on('did-finish-load', () => {
-    cpusAnteriores = null; redeAnterior = null;
+    medidorCpu.reiniciar(); ramMediana.reiniciar();
+    gpuMediaMovel.reiniciar(); tempMediana.reiniciar(); redeAnterior = null;
     if (timerMetricas) clearInterval(timerMetricas);
     if (timerExtra) clearInterval(timerExtra);
     win.webContents.send('metricas', metricas());
@@ -487,12 +578,12 @@ function criarJanela() {
       if (win && !win.isDestroyed()) win.webContents.send('metricas', metricas());
     }, 1000);
     metricasExtra();
-    timerExtra = setInterval(metricasExtra, 5000);
+    timerExtra = setInterval(metricasExtra, 10000);
     if (!app.isPackaged) modoPrint();
   });
 
   win.on('close', (evento) => {
-    // Fechar esconde na bandeja (painel da segunda tela); sair é pelo menu da bandeja.
+    // Fechar esconde na bandeja; sair é pelo menu da bandeja.
     if (!saindo && bandeja) { evento.preventDefault(); win.hide(); }
   });
   win.on('closed', () => {
@@ -525,8 +616,10 @@ if (!app.requestSingleInstanceLock()) {
     session.defaultSession.setPermissionRequestHandler((_wc, _permissao, callback) => callback(false));
     session.defaultSession.setPermissionCheckHandler(() => false);
     instalarMenuEdicao();
+    iniciarColetorCpu();
     criarJanela();
     criarBandeja();
   });
+  app.on('before-quit', () => { saindo = true; pararColetorCpu(); });
   app.on('window-all-closed', () => app.quit());
 }

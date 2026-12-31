@@ -1,5 +1,5 @@
 'use strict';
-/* Analisador de PC v2.0.0 — programa de saúde do computador.
+/* Analisador de PC v2.0.3 — programa de saúde do computador.
    Painel fixo e bonito (relógio/data, tempo com ícones, mídia
    voltar/play-pause/avançar e desempenho), visão geral com cada peça
    individual e análise de problemas somente leitura.
@@ -165,7 +165,12 @@ function atualizarBarra(id, pct) {
   i.className = seguro >= 90 ? 'critico' : seguro >= 75 ? 'alerta' : '';
 }
 function pctLivre(u) {
-  const total = Number(u && u.totalGB), livre = Number(u && u.livreGB);
+  // Bytes exatos quando a coleta traz (v2.0.1): percentual e alerta de
+  // pouco espaço não dependem mais dos GB arredondados para exibição.
+  let total = Number(u && u.totalBytes), livre = Number(u && u.livreBytes);
+  if (!Number.isFinite(total) || !Number.isFinite(livre) || total <= 0) {
+    total = Number(u && u.totalGB); livre = Number(u && u.livreGB);
+  }
   if (!Number.isFinite(total) || !Number.isFinite(livre) || total <= 0) return null;
   return Math.max(0, Math.min(100, 100 * livre / total));
 }
@@ -200,7 +205,7 @@ function seloSaude(saude) {
 
 /* ===== Análise de problemas (somente leitura, dados reais) =====
    Cada problema: gravidade, título, explicação simples e sugestão.
-   Nada é corrigido automaticamente — quem decide é o usuário. */
+   Nada é corrigido automaticamente — quem decide é o Tiago. */
 function analisarProblemas(d) {
   const problemas = [];
   const add = (gravidade, titulo, explicacao, sugestao) =>
@@ -643,7 +648,7 @@ function secaoPainel(d) {
   <section class="secao${abaAtual === 'painel' ? ' ativa' : ''}" id="aba-painel">
     <div class="painel-topo">
       <h1>Painel</h1>
-      <div class="descricao">Saúde do computador na segunda tela.</div>
+      <div class="descricao">Saúde do computador em tempo real.</div>
       <button class="botao secundario" id="btn-sempre-acima" aria-pressed="false" title="Deixa esta janela por cima das outras. Clique de novo para desligar.">📌 Sempre acima</button>
       <button class="botao secundario" id="btn-tela-cheia">⛶ Tela cheia</button>
       <button class="botao" id="btn-personalizar">🎨 Personalizar</button>
@@ -690,10 +695,11 @@ function secaoPainel(d) {
           </div>
           <div class="desemp-linha">
             <div class="desemp-topo"><span class="desemp-nome">Rede</span><span class="desemp-valor desemp-rede">⬇ <span id="p-down">–</span> · ⬆ <span id="p-up">–</span></span></div>
-            <div class="detalhe">Velocidade medida nos adaptadores de rede.</div>
+            <div class="detalhe">Média dos últimos segundos nos adaptadores físicos ativos.</div>
           </div>
           <div class="desemp-linha">
             <div class="desemp-topo"><span class="desemp-nome">Discos — espaço livre</span></div>
+            <div class="detalhe">Espaço na última coleta (botão Atualizar coleta renova).</div>
             ${d.armazenamento.unidades.length ? d.armazenamento.unidades.map(u => {
                 const livre = pctLivre(u);
                 const pct = livre === null ? 0 : Math.round(100 - livre);
@@ -1095,7 +1101,7 @@ function secaoPersonalizar() {
           <label class="opcao"><input type="radio" name="fonte" value="normal"> Normal</label>
           <label class="opcao"><input type="radio" name="fonte" value="grande"> Grande</label>
         </div>
-        <div class="detalhe">Vale para o Painel (segunda tela). “Grande” ajuda a ler de longe.</div>
+        <div class="detalhe">Vale para o Painel. “Grande” ajuda a ler de longe.</div>
       </div>
       <div class="cartao"><h3>Janela transparente e sempre acima</h3>
         <div class="detalhe">Opacidade da janela: <b id="opacidade-valor"></b></div>
@@ -1111,7 +1117,7 @@ function secaoPersonalizar() {
         <div class="opcoes-linha">
           <label class="opcao"><input type="checkbox" id="chk-iniciar"> Abrir o Analisador junto com o Windows</label>
         </div>
-        <div class="detalhe">Vem desligado. Ligando, o painel já aparece na segunda tela quando o PC liga.</div>
+        <div class="detalhe">Vem desligado. Ligando, o programa já abre quando o PC liga.</div>
       </div>
       <div class="cartao"><h3>Imagem de fundo</h3>
         <div class="detalhe">Escolha uma imagem sua. Ela fica só neste computador, atrás dos cartões.</div>
