@@ -1,84 +1,183 @@
-# Coletor continuo de uso do processador - SOMENTE LEITURA.
-# v2.0.2: a fonte e o contador de desempenho do proprio Windows
-# (Win32_PerfFormattedData_Counters_ProcessorInformation,
-# PercentProcessorUtility) - o mesmo numero que o Gerenciador de
-# Tarefas mostra, ja normalizado pela frequencia e pelo
-# estacionamento de nucleos. Os tempos brutos de os.cpus() (Node)
-# distorcem em nucleo estacionado/turbo no Ryzen: em uso leve real
-# de ~28% eles mostravam media de ~91% com varios nucleos em 100%.
-# Nomes de classe/propriedade WMI nao dependem do idioma do Windows.
-# Processo persistente: uma consulta por segundo, uma linha JSON
-# por amostra na saida padrao. A primeira amostra e descartada
-# (contador formatado precisa de duas leituras para valer).
-$ErrorActionPreference = 'SilentlyContinue'
+# Coletor continuo de uso do processador e memoria - SOMENTE LEITURA.
+# v2.0.7: total pela SOMA DO TEMPO DE CPU DOS PROCESSOS.
+# Historico do defeito no PC real (Ryzen 5 5600G, 12 logicos):
+#  - tempos brutos por nucleo (os.cpus): 89% em uso leve (~28%).
+#  - contador de utilidade formatado: 94% (uso leve ~13%).
+#  - tempo do processador formatado: 12% com o Gerenciador aberto,
+#    84% com ele fechado (consulta cara contaminando a janela).
+#  - contadores brutos de ocio por nucleo (v2.0.6): nucleos
+#    100/68/100/73/100/40/100/43/100/100/100/100 em uso leve.
+# O tempo ocioso acumulado de nucleo estacionado/dormindo nao
+# avanca como tempo real, entao qualquer uso por nucleo derivado
+# de ocio crava em 100%. Por nucleo nao ha fonte confiavel aqui;
+# o programa declara indisponivel em vez de mostrar numero falso.
+# Formula do Gerenciador de Tarefas atual para o total:
+#   uso% = soma do tempo de CPU dos processos entre amostras
+#          / (tempo decorrido x processadores logicos) x 100
+# Tempo de CPU de processo so avanca quando o processo trabalha:
+# nao depende de nucleo acordado, estacionamento ou frequencia.
+# Coleta barata: somar TotalProcessorTime via .NET, sem o processo
+# Idle (Id 0, cujo tempo e o ocio). Processo protegido/encerrado
+# no meio da leitura e ignorado e contado em processosIgnorados.
+# RAM (v2.0.9): consulta WMI de RAM so a cada 5 amostras
+# (10 s), nao a cada 2 s - a consulta periodica tocava paginas
+# e alimentava as listas que ela mede (relato real: RAM 40%
+# com o Gerenciador aberto, 47% ao fechar). A soma de CPU
+# continua a cada 2 s; nas amostras sem RAM os campos de RAM
+# vao nulos e o programa mantem a ultima leitura (frescor
+# de 25 s). A exibicao tambem exclui o cache modificado do
+# "em uso" (ver cpu-windows.js), declarado na tela.
+# RAM (v2.0.8): UMA consulta a
+# Win32_PerfRawData_PerfOS_Memory com AvailableMBytes,
+# AvailableBytes e as listas cruas (livre+zero, standby core/
+# normal/reserva, modificado). Pela definicao, o disponivel e
+# livre+zero+standby (modificado NAO entra); no print da v2.0.7
+# o AvailableMBytes sozinho deu disponivel ~17,1 GB (usado
+# 14,8/31,9 GB, 46%) contra ~20,0 GB da referencia do
+# Gerenciador (11,9 GB/37%). O programa agora soma as listas
+# em bytes e guarda todos os crus para o diagnostico.
+# Total visivel (utilizavel, sem reserva de hardware) e soma
+# dos pentes sao lidos UMA vez, antes do laco, so para o
+# diagnostico - nao pesam em cada amostra.
+# Erro vira linha JSON com etapa e mensagem, nunca silencio.
+# Nomes WMI nao dependem do idioma do Windows.
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$sessao = $null
-try { $sessao = New-CimSession -ErrorAction Stop } catch { $sessao = $null }
+function Emitir($obj) {
+  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
+  [Console]::Out.Flush()
+}
+function Emitir-Erro($etapa, $erro) {
+  $msg = [string]$erro.Exception.Message
+  if ($msg.Length -gt 300) { $msg = $msg.Substring(0, 300) }
+  Emitir ([ordered]@{ tipo = 'erro'; etapa = $etapa; mensagem = $msg })
+}
 
-function Ler-UsoCpu {
-  $params = @{
-    ClassName = 'Win32_PerfFormattedData_Counters_ProcessorInformation'
-    Property  = @('Name', 'PercentProcessorUtility', 'PercentProcessorTime')
-    ErrorAction = 'Stop'
+function Texto-Numero($valor) {
+  if ($null -eq $valor) { return $null }
+  return ([double]$valor).ToString(
+    'F0', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Totais de RAM para o diagnostico, lidos uma vez (somente
+# leitura): TotalVisibleMemorySize vem em KB e ja e o
+# utilizavel (sem reserva de hardware); a soma de Capacity
+# dos pentes e o instalado. Reserva = instalado - visivel.
+$script:ramTotalVisivelKB = $null
+$script:ramInstaladaBytes = $null
+try {
+  $osInfo = Get-CimInstance -ClassName 'Win32_OperatingSystem' `
+    -Property TotalVisibleMemorySize | Select-Object -First 1
+  if ($osInfo -and $osInfo.TotalVisibleMemorySize -gt 0) {
+    $script:ramTotalVisivelKB = [double]$osInfo.TotalVisibleMemorySize
   }
-  if ($sessao) { $params.CimSession = $sessao }
-  $instancias = @(Get-CimInstance @params)
-  $total = $null
-  $nucleos = @()
-  foreach ($i in $instancias) {
-    $nome = [string]$i.Name
-    $utilidade = $i.PercentProcessorUtility
-    if ($null -eq $utilidade) { $utilidade = $i.PercentProcessorTime }
-    if ($null -eq $utilidade) { continue }
-    $valor = [double]$utilidade
-    if ($nome -eq '_Total') { $total = $valor }
-    elseif ($nome -match '^(\d+),(\d+)$') {
-      $nucleos += [pscustomobject]@{
-        grupo = [int]$Matches[1]; indice = [int]$Matches[2]; valor = $valor
-      }
-    }
+} catch { Emitir-Erro 'ram-total-visivel' $_ }
+try {
+  $somaPentes = (@(Get-CimInstance -ClassName 'Win32_PhysicalMemory' `
+    -Property Capacity) |
+    Measure-Object -Property Capacity -Sum).Sum
+  if ($somaPentes -gt 0) {
+    $script:ramInstaladaBytes = [double]$somaPentes
   }
-  if ($null -eq $total -or -not $nucleos.Count) { return $null }
-  $ordenados = @($nucleos | Sort-Object grupo, indice | ForEach-Object { $_.valor })
-  # Memoria disponivel pelo contador do Windows (Available MBytes),
-  # o mesmo "disponivel" do Gerenciador de Tarefas: em uso = total -
-  # disponivel. A fonte anterior (memoria livre do sistema via Node)
-  # contava ~2 GB a mais no PC real (13,7 GB mostrados x 11,6 GB do
-  # Gerenciador).
-  $disponivelMB = $null
+} catch { Emitir-Erro 'ram-instalada' $_ }
+
+function Ler-AmostraProcessos($comRam) {
+  $inicio = [DateTime]::UtcNow
+  $somaSegundos = 0.0
+  $contados = 0
+  $ignorados = 0
+  $processos = [System.Diagnostics.Process]::GetProcesses()
   try {
-    $paramsMem = @{
-      ClassName = 'Win32_PerfFormattedData_PerfOS_Memory'
-      Property  = @('AvailableMBytes')
-      ErrorAction = 'Stop'
+    foreach ($proc in $processos) {
+      try {
+        if ($proc.Id -eq 0) { continue } # Idle: tempo de ocio, fora
+        $somaSegundos += $proc.TotalProcessorTime.TotalSeconds
+        $contados++
+      } catch { $ignorados++ }
+      finally { $proc.Dispose() }
     }
-    if ($sessao) { $paramsMem.CimSession = $sessao }
-    $mem = Get-CimInstance @paramsMem | Select-Object -First 1
-    if ($mem -and $null -ne $mem.AvailableMBytes) {
-      $disponivelMB = [double]$mem.AvailableMBytes
+  } finally {
+    # GetProcesses devolve objetos novos; os nao visitados por uma
+    # excecao fora do laco tambem precisam ser liberados.
+    foreach ($proc in $processos) { try { $proc.Dispose() } catch {} }
+  }
+  if (-not $contados) { throw 'nenhum processo legivel para somar CPU' }
+  $instanteMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $ramMB = $null; $fonteRam = $null
+  $ramAvailableBytes = $null; $ramLivreZeroBytes = $null
+  $ramStandbyCoreBytes = $null; $ramStandbyNormalBytes = $null
+  $ramStandbyReserveBytes = $null; $ramModificadoBytes = $null
+  if ($comRam) {
+  try {
+    # Uma consulta so: Available e listas do mesmo instante.
+    $propriedadesRam = @('AvailableMBytes', 'AvailableBytes',
+      'FreeAndZeroPageListBytes', 'StandbyCacheCoreBytes',
+      'StandbyCacheNormalPriorityBytes',
+      'StandbyCacheReserveBytes', 'ModifiedPageListBytes')
+    $mem = Get-CimInstance `
+      -ClassName 'Win32_PerfRawData_PerfOS_Memory' `
+      -Property $propriedadesRam | Select-Object -First 1
+    if (-not $mem) { throw 'classe de memoria vazia' }
+    if ($null -ne $mem.AvailableMBytes) {
+      $ramMB = [double]$mem.AvailableMBytes
+      $fonteRam = 'contador do Windows'
     }
-  } catch { $disponivelMB = $null }
+    $ramAvailableBytes = Texto-Numero $mem.AvailableBytes
+    $ramLivreZeroBytes = Texto-Numero $mem.FreeAndZeroPageListBytes
+    $ramStandbyCoreBytes = Texto-Numero $mem.StandbyCacheCoreBytes
+    $ramStandbyNormalBytes = Texto-Numero `
+      $mem.StandbyCacheNormalPriorityBytes
+    $ramStandbyReserveBytes = Texto-Numero `
+      $mem.StandbyCacheReserveBytes
+    $ramModificadoBytes = Texto-Numero $mem.ModifiedPageListBytes
+    if ($null -eq $ramMB -and $null -eq $ramAvailableBytes -and
+        $null -eq $ramLivreZeroBytes) {
+      throw 'AvailableMBytes, AvailableBytes e listas vazios'
+    }
+  } catch { Emitir-Erro 'ram' $_ }
+  }
   return [ordered]@{
-    total = $total; nucleos = $ordenados
-    memoriaDisponivelMB = $disponivelMB
+    tipo = 'amostra-processos'
+    # Soma como texto com casas fixas: nao perder precisao no JSON.
+    somaCpuProcessosSegundos = $somaSegundos.ToString(
+      'F3', [System.Globalization.CultureInfo]::InvariantCulture)
+    instanteMs = $instanteMs
+    processadoresLogicos = [Environment]::ProcessorCount
+    processosContados = $contados
+    processosIgnorados = $ignorados
+    memoriaDisponivelMB = $ramMB; fonteRam = $fonteRam
+    # Crus de RAM (texto, sem perder precisao no JSON): o
+    # programa soma livre+zero+standby e o diagnostico mostra
+    # cada parcela, o modificado e os totais.
+    ramAvailableMBytes = Texto-Numero $ramMB
+    ramAvailableBytes = $ramAvailableBytes
+    ramLivreZeroBytes = $ramLivreZeroBytes
+    ramStandbyCoreBytes = $ramStandbyCoreBytes
+    ramStandbyNormalBytes = $ramStandbyNormalBytes
+    ramStandbyReserveBytes = $ramStandbyReserveBytes
+    ramModificadoBytes = $ramModificadoBytes
+    ramTotalVisivelKB = Texto-Numero $script:ramTotalVisivelKB
+    ramInstaladaBytes = Texto-Numero $script:ramInstaladaBytes
+    consultaMs = [int]([DateTime]::UtcNow - $inicio).TotalMilliseconds
   }
 }
 
-# Aquecimento: descarta a primeira leitura do contador formatado.
-try { $null = Ler-UsoCpu } catch { }
-Start-Sleep -Milliseconds 1000
-
+Emitir ([ordered]@{ tipo = 'status'; etapa = 'inicio'
+                    mensagem = 'coletor de metricas iniciado (soma dos processos)' })
+$amostraNumero = 0
 while ($true) {
+  Emitir ([ordered]@{ tipo = 'status'; etapa = 'consultando'
+                      mensagem = 'somando tempo de CPU dos processos' })
   $inicio = [DateTime]::UtcNow
-  try {
-    $leitura = Ler-UsoCpu
-    if ($leitura) {
-      [Console]::Out.WriteLine(($leitura | ConvertTo-Json -Compress))
-      [Console]::Out.Flush()
-    }
-  } catch { }
+  # RAM na primeira amostra e depois a cada 5 (10 s).
+  $comRam = ($amostraNumero % 5) -eq 0
+  $amostraNumero++
+  try { Emitir (Ler-AmostraProcessos $comRam) }
+  catch { Emitir-Erro 'amostra-processos' $_ }
   $gasto = ([DateTime]::UtcNow - $inicio).TotalMilliseconds
-  $espera = [int][math]::Max(200, 1000 - $gasto)
+  # Amostra a cada 2 s: janela longa o bastante para o custo da
+  # propria soma (milissegundos) nao pesar na medicao.
+  $espera = [int][math]::Max(500, 2000 - $gasto)
   Start-Sleep -Milliseconds $espera
 }

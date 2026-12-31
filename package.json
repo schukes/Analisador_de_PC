@@ -1,7 +1,16 @@
 {
-  "description": "Analisador de PC: saude do computador em tempo real, cada peca detalhada e analise de problemas. Somente leitura.",
+  "description": "Analisador de PC: diagnostico tecnico profissional, hardware, sensores, monitoramento e relatorios. Somente leitura.",
   "main": "src/main.js",
   "name": "analisador-de-pc",
   "productName": "AnalisadorDePC",
-  "version": "2.0.3"
+  "version": "3.0.1",
+  "scripts": {
+    "start": "electron .",
+    "test": "node testes/teste-cpu.js && node testes/teste-metricas.js && node testes/base-teste-coletor.js && node testes/teste-diagnostico.js",
+    "dist": "electron-packager . AnalisadorDePC --platform=win32 --arch=x64 --out=dist --overwrite --icon=assets/icon.ico --ignore=\"^/(testes|prints|musica-futura|dist)(/|$)\" --ignore=\"RELATORIO-AUDITORIA.md\" --ignore=\"AUDITORIA-V3.md\""
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.8.2"
+  }
 }

@@ -268,7 +268,31 @@ $resultado = [ordered]@{
   }
   memoria = [ordered]@{
     totalGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
-    livreGB = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+    # Disponivel (livre+zero+standby), igual ao Gerenciador;
+    # FreePhysicalMemory sozinho superestima o uso e gerava alerta falso.
+    # v2.0.8: soma das listas cruas, a mesma fonte do painel ao
+    # vivo; AvailableMBytes formatado e FreePhysicalMemory sao
+    # so reserva se as listas nao vierem.
+    livreGB = $(try {
+      $propsMem = @('FreeAndZeroPageListBytes',
+        'StandbyCacheCoreBytes', 'StandbyCacheNormalPriorityBytes',
+        'StandbyCacheReserveBytes', 'AvailableMBytes')
+      $memCrua = Get-CimInstance -ErrorAction Stop `
+        -ClassName 'Win32_PerfRawData_PerfOS_Memory' `
+        -Property $propsMem | Select-Object -First 1
+      if ($memCrua -and $null -ne $memCrua.FreeAndZeroPageListBytes -and
+          $null -ne $memCrua.StandbyCacheCoreBytes -and
+          $null -ne $memCrua.StandbyCacheNormalPriorityBytes -and
+          $null -ne $memCrua.StandbyCacheReserveBytes) {
+        $somaListas = [double]$memCrua.FreeAndZeroPageListBytes +
+          [double]$memCrua.StandbyCacheCoreBytes +
+          [double]$memCrua.StandbyCacheNormalPriorityBytes +
+          [double]$memCrua.StandbyCacheReserveBytes
+        [math]::Round($somaListas / 1GB, 1)
+      } elseif ($memCrua -and $null -ne $memCrua.AvailableMBytes) {
+        [math]::Round($memCrua.AvailableMBytes / 1024, 1)
+      } else { [math]::Round($os.FreePhysicalMemory / 1MB, 1) }
+    } catch { [math]::Round($os.FreePhysicalMemory / 1MB, 1) })
     slots = $slotsRam
     modulos = $modulosRam
   }

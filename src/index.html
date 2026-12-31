@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src https://api.open-meteo.com https://geocoding-api.open-meteo.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src https://api.open-meteo.com https://geocoding-api.open-meteo.com; base-uri 'none'; form-action 'none'">
 <title>Analisador de PC</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
@@ -145,6 +145,9 @@
   .miniatura-fundo{max-width:260px;max-height:150px;border-radius:12px;border:1px solid var(--borda);display:block;margin-top:10px}
   .mini-botoes{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
   .mini-botoes button{background:var(--painel2);border:1px solid var(--borda);color:var(--texto);border-radius:10px;padding:9px 13px;font-size:13.5px;cursor:pointer}
+  .grade-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+  .sensor{font-size:26px;font-weight:750}.sensor small{font-size:13px;color:var(--muted)}
+  .json-caixa{white-space:pre-wrap;word-break:break-word;background:var(--painel);border:1px solid var(--borda);border-radius:12px;padding:14px;font-family:Consolas,monospace;font-size:12px;line-height:1.55;max-height:520px;overflow:auto}
   :focus-visible{outline:2px solid var(--azul2);outline-offset:2px}
 </style>
 </head>
@@ -157,21 +160,27 @@
   <nav id="nav">
     <button data-aba="painel" class="ativa">▣ Painel</button>
     <button data-aba="geral">◈ Visão geral</button>
-    <button data-aba="problemas">⚕ Análise de problemas</button>
+    <button data-aba="hardware">▦ Hardware</button>
+    <button data-aba="temperaturas">🌡 Temperaturas</button>
+    <button data-aba="monitoramento">📈 Monitoramento</button>
+    <button data-aba="rede">🌐 Rede</button>
+    <button data-aba="problemas">⚕ Diagnóstico</button>
+    <button data-aba="relatorios">▤ Relatórios</button>
     <button data-aba="processador">▦ Processador</button>
     <button data-aba="memoria">▤ Memória</button>
     <button data-aba="video">▣ Placa de vídeo</button>
     <button data-aba="armazenamento">▥ Armazenamento</button>
-    <button data-aba="sistema">⬢ Sistema</button>
+    <button data-aba="sistema">⬢ Windows</button>
     <button data-aba="inicializacao">⏻ Inicialização</button>
     <button data-aba="processos">☰ Processos</button>
     <button data-aba="servicos">⚙ Serviços</button>
     <button data-aba="programas">▦ Programas</button>
-    <button data-aba="personalizar">🎨 Personalizar</button>
+    <button data-aba="personalizar">⚙ Configurações</button>
   </nav>
-  <div class="rodape">Como usar: o Painel resume o computador em tempo real. A Visão geral mostra cada peça, e a Análise de problemas aponta o que merece atenção — sem corrigir nada sozinha.<br>Analisador de PC v2.0.3</div>
+  <div class="rodape">Como usar: o Painel resume o computador em tempo real. A Visão geral mostra cada peça, e a Análise de problemas aponta o que merece atenção — sem corrigir nada sozinha.<br>Analisador de PC v3.0.1</div>
 </aside>
 <main id="conteudo"><div class="carregando">Coletando informações do computador…</div></main>
+<script src="diagnostico-inteligente.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

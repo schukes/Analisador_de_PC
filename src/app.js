@@ -1,5 +1,5 @@
 'use strict';
-/* Analisador de PC v2.0.3 — programa de saúde do computador.
+/* Analisador de PC v2.0.9 — programa de saúde do computador.
    Painel fixo e bonito (relógio/data, tempo com ícones, mídia
    voltar/play-pause/avançar e desempenho), visão geral com cada peça
    individual e análise de problemas somente leitura.
@@ -9,6 +9,8 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const nd = '<span style="color:var(--muted)">não disponível</span>';
 const val = (v, suf = '') => (v === null || v === undefined || v === '') ? nd : esc(v) + suf;
 let dados = null;
+let avancado = null, avancadoErro = null, testeRede = null;
+let historicoMonitor = { cpu: [], ram: [], gpu: [], redeDown: [], redeUp: [], tempCpu: [], tempGpu: [] };
 let historicoCpu = [], historicoRam = [];
 let ultimaMetrica = null, ultimaMetricaExtra = null;
 let abaAtual = 'painel';
@@ -35,6 +37,34 @@ function alternarBarraLateral() {
 }
 aplicarBarraLateral(localStorage.getItem('barra-lateral-recolhida') === '1');
 document.getElementById('btn-barra-recolher').addEventListener('click', alternarBarraLateral);
+document.addEventListener('click', async (evento) => {
+  if (!evento.target || evento.target.id !== 'btn-copiar-diagnostico') return;
+  const aviso = document.getElementById('diagnostico-copiado');
+  const caixa = document.getElementById('diagnostico-texto');
+  try {
+    const r = await window.pc.copiarDiagnostico();
+    if (!r || !r.ok || typeof r.texto !== 'string') throw new Error('sem diagnostico');
+    // v2.0.7: o diagnostico fica VISIVEL e selecionavel na tela,
+    // sem depender da area de transferencia (que falhou no PC
+    // real). Copiar e so um atalho: processo principal primeiro,
+    // navigator.clipboard como reserva.
+    if (caixa) {
+      caixa.value = r.texto;
+      caixa.style.display = 'block';
+      caixa.focus();
+      caixa.select();
+    }
+    let copiado = r.copiado === true;
+    if (!copiado) {
+      try { await navigator.clipboard.writeText(r.texto); copiado = true; } catch {}
+    }
+    if (aviso) aviso.textContent = copiado
+      ? 'Diagnóstico copiado — é só colar na conversa. Ele também ficou na caixa abaixo.'
+      : 'Não consegui copiar automaticamente, mas o diagnóstico está na caixa abaixo: selecione tudo (Ctrl+A) e copie (Ctrl+C), ou mande um print dele.';
+  } catch {
+    if (aviso) aviso.textContent = 'Não consegui gerar o diagnóstico agora. Tente de novo em alguns segundos.';
+  }
+});
 document.getElementById('btn-barra-flutuante').addEventListener('click', alternarBarraLateral);
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'b' || e.key === 'B')) {
@@ -198,19 +228,28 @@ function idadeDias(iso) {
 }
 function seloSaude(saude) {
   if (!saude) return nd;
-  return /healthy|saud/i.test(saude)
-    ? '<span class="selo verde">Saudável</span>'
-    : `<span class="selo vermelho">${esc(saude)}</span>`;
+  if (/healthy|saud/i.test(saude)) return '<span class="selo verde">Saudável</span>';
+  if (/unknown|desconhec/i.test(saude)) return '<span class="selo amarelo">Não informado</span>';
+  return `<span class="selo vermelho">${esc(saude)}</span>`;
 }
 
 /* ===== Análise de problemas (somente leitura, dados reais) =====
    Cada problema: gravidade, título, explicação simples e sugestão.
-   Nada é corrigido automaticamente — quem decide é o Tiago. */
+   Nada é corrigido automaticamente — quem decide é o usuário. */
 function analisarProblemas(d) {
   const problemas = [];
   const add = (gravidade, titulo, explicacao, sugestao) =>
     problemas.push({ gravidade, titulo, explicacao, sugestao });
   const sis = d.sistema || {}, mem = d.memoria || {};
+  // Coleta incompleta nao vira "saudavel": ausencia de dado e declarada.
+  const faltando = [];
+  if (!d.defender) faltando.push('antivírus');
+  if (!(d.armazenamento.discosFisicos || []).length) faltando.push('discos');
+  if (!d.processador || !d.processador.nome) faltando.push('processador');
+  if (!mem.totalGB) faltando.push('memória');
+  if (faltando.length) add('info', 'Coleta incompleta nesta leitura',
+    `Não consegui ler: ${faltando.join(', ')}. A nota e os alertas valem só para o que foi lido — ausência de dado não é sinal de saúde.`,
+    'Clique em Atualizar coleta; se persistir, pode ser permissão ou serviço do Windows parado.');
   const discos = d.armazenamento.discosFisicos || [];
   const unidades = d.armazenamento.unidades || [];
 
@@ -348,7 +387,7 @@ function analisarProblemas(d) {
     `Computador ligado há ${idadeBoot} dias sem reiniciar`,
     'Muito tempo sem reiniciar acumula atualização pendente e programa travado em segundo plano.',
     'Uma reiniciada de vez em quando faz bem — e instala o que estiver pendente.');
-  if (d.bateria && Number.isFinite(Number(d.bateria.cargaPct)) && d.bateria.cargaPct <= 20
+  if (d.bateria && d.bateria.cargaPct !== null && d.bateria.cargaPct !== undefined && Number.isFinite(Number(d.bateria.cargaPct)) && d.bateria.cargaPct <= 20
       && !/carregando|charging/i.test(d.bateria.estado || '')) {
     add('info', `Bateria em ${d.bateria.cargaPct}%`,
       'A bateria está baixa e não parece estar carregando.',
@@ -681,7 +720,7 @@ function secaoPainel(d) {
           <div class="desemp-linha">
             <div class="desemp-topo"><span class="desemp-nome">Processador</span><span class="desemp-valor"><span id="p-cpu">–</span><small>%</small></span></div>
             <div id="p-cpu-barra"></div>
-            <div class="detalhe">${val(cpu.nome)} · Temperatura: <b id="p-temp">${cpu.temperaturaC ? cpu.temperaturaC + ' °C' : 'não disponível'}</b></div>
+            <div class="detalhe">${val(cpu.nome)} · Temperatura (zona térmica): <b id="p-temp">${cpu.temperaturaC ? cpu.temperaturaC + ' °C' : 'não disponível'}</b><br><span id="p-cpu-fonte">Fonte da medição: –</span></div>
           </div>
           <div class="desemp-linha">
             <div class="desemp-topo"><span class="desemp-nome">Memória RAM</span><span class="desemp-valor"><span id="p-ram">–</span><small>%</small></span></div>
@@ -732,7 +771,7 @@ function componentesIndividuais(d) {
     ['Arquitetura', val(cpu.arquitetura)],
     ['Virtualização', cpu.virtualizacao === null || cpu.virtualizacao === undefined ? null
       : cpu.virtualizacao ? 'Ativada no firmware' : 'Desativada no firmware'],
-    ['Temperatura', cpu.temperaturaC ? cpu.temperaturaC + ' °C' : 'não disponível (o Windows não expõe a leitura neste PC)'],
+    ['Temperatura (zona térmica)', cpu.temperaturaC ? cpu.temperaturaC + ' °C' : 'não disponível (o Windows não expõe a leitura neste PC)'],
   ]));
   partes.push(cartaoComponente('Placa-mãe e computador',
     val([sis.fabricantePc, sis.modeloPc].filter(Boolean).join(' ') || null), [
@@ -856,7 +895,7 @@ function secaoGeral(d, av) {
       <div class="cartao"><h3>Uso ao vivo</h3>
         <div class="grande"><span id="cpu-agora">–</span><small>% CPU</small></div>
         <canvas class="grafico" id="graf-cpu"></canvas>
-        <div class="detalhe" style="margin-top:12px">Memória: <b id="ram-agora">–</b> · total ${val(mem.totalGB)} GB em ${(mem.modulos || []).length || '–'} pente(s), ${val(mem.slots)} slot(s)</div>
+        <div class="detalhe" id="geral-fonte">Fonte da medição: –</div><div class="detalhe" style="margin-top:12px">Memória: <b id="ram-agora">–</b> · total ${val(mem.totalGB)} GB em ${(mem.modulos || []).length || '–'} pente(s), ${val(mem.slots)} slot(s)</div>
         <canvas class="grafico" id="graf-ram" style="height:56px"></canvas>
       </div>
     </div>
@@ -899,6 +938,7 @@ function secaoProblemas(d, av) {
         <h4>Nenhum problema encontrado</h4>
         <p>Nas verificações automáticas — espaço em disco, saúde dos discos, memória, inicialização, antivírus, atualizações, drivers, dispositivos e temperatura (quando há leitura) — está tudo bem. Computador saudável. 🎉</p>
       </div></div>`}
+    ${diagnosticosInteligentesHtml(d, av)}
     <div class="detalhe" style="margin-top:14px">O que é verificado: espaço livre e saúde dos discos, SSD presente, quantidade e ocupação da memória, pentes e slots, programas na inicialização, Defender ligado e atualizado, idade da última atualização do Windows, drivers de vídeo/rede antigos, dispositivos com erro, temperatura do processador (só se o Windows expuser a leitura), plano de energia, processo consumindo muita memória, tempo sem reiniciar e bateria baixa.</div>
   </section>`;
 }
@@ -908,7 +948,7 @@ function outrasSecoes(d) {
   const tiposRam = {20:'DDR',21:'DDR2',24:'DDR3',26:'DDR4',34:'DDR5'};
   const processador = `
   <section class="secao${abaAtual === 'processador' ? ' ativa' : ''}" id="aba-processador">
-    <h1>Processador</h1><div class="descricao">Uso ao vivo por núcleo e especificações lidas do hardware.</div>
+    <h1>Processador</h1><div class="descricao">Uso ao vivo e especificações lidas do hardware.</div>
     ${cartaoComponente('Processador', val(cpu.nome), [
       ['Marca', val(cpu.fabricante)],
       ['Núcleos / threads', cpu.nucleos ? `${cpu.nucleos} / ${val(cpu.threads)}` : null],
@@ -920,9 +960,9 @@ function outrasSecoes(d) {
       ['Arquitetura', val(cpu.arquitetura)],
       ['Virtualização', cpu.virtualizacao === null || cpu.virtualizacao === undefined ? null
         : cpu.virtualizacao ? 'Ativada no firmware' : 'Desativada no firmware'],
-      ['Temperatura', cpu.temperaturaC ? cpu.temperaturaC + ' °C' : 'não disponível (o Windows não expõe a leitura neste PC)'],
+      ['Temperatura (zona térmica)', cpu.temperaturaC ? cpu.temperaturaC + ' °C' : 'não disponível (o Windows não expõe a leitura neste PC)'],
     ])}
-    <div class="cartao"><h3>Uso por núcleo (ao vivo)</h3><div class="nucleos" id="nucleos"></div></div>
+    <div class="cartao"><h3>Uso do processador (ao vivo)</h3><div class="detalhe" id="nucleos-fonte">Fonte da medição: –</div><div class="nucleos" id="nucleos"></div><div class="detalhe" id="diagnostico-coletor" style="margin-top:10px"></div><button class="botao secundario" id="btn-copiar-diagnostico" style="margin-top:10px">Mostrar diagnóstico das métricas</button><div class="detalhe" id="diagnostico-copiado" style="margin-top:6px"></div><textarea id="diagnostico-texto" readonly rows="14" spellcheck="false" style="display:none;width:100%;margin-top:10px;box-sizing:border-box;background:var(--painel2,#0e1626);color:var(--texto,#e8eefc);border:1px solid var(--borda,#1b2a45);border-radius:10px;padding:10px;font-family:Consolas,monospace;font-size:12px;line-height:1.5;resize:vertical"></textarea></div>
   </section>`;
 
   const memoria = `
@@ -1301,8 +1341,9 @@ function ligarPersonalizacao() {
 
 function renderizar(d) {
   const av = avaliar(d);
-  $('#conteudo').innerHTML = secaoPainel(d) + secaoGeral(d, av) + secaoProblemas(d, av)
+  $('#conteudo').innerHTML = secaoPainel(d) + secaoGeral(d, av) + secoesV3(d, av) + secaoProblemas(d, av)
     + outrasSecoes(d) + secaoPersonalizar();
+  ligarSecoesV3(d, av);
   document.querySelectorAll('#nav button').forEach(b => {
     b.classList.toggle('ativa', b.dataset.aba === abaAtual);
     if (b.dataset.aba === abaAtual) b.setAttribute('aria-current', 'page');
@@ -1441,6 +1482,9 @@ function aplicarMetricas(m, reaplicando) {
   if (!reaplicando) {
     historicoCpu.push(m.cpu); if (historicoCpu.length > 60) historicoCpu.shift();
     historicoRam.push(m.ramPct); if (historicoRam.length > 60) historicoRam.shift();
+    historicoMonitor.cpu.push(m.cpu); historicoMonitor.ram.push(m.ramPct);
+    Object.values(historicoMonitor).forEach(h => { while (h.length > 120) h.shift(); });
+    desenharMonitoramento();
   }
   const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
   set('cpu-agora', m.cpu);
@@ -1451,16 +1495,31 @@ function aplicarMetricas(m, reaplicando) {
   set('uptime', horas >= 48 ? (horas / 24).toFixed(1) + ' dias' : horas.toFixed(1) + ' h');
   atualizarBarra('ram-barra', m.ramPct);
   set('p-cpu', m.cpu); set('p-ram', m.ramPct);
-  set('p-ram-texto', `${m.ramUsadaGB} GB de ${m.ramTotalGB} GB`);
+  set('p-ram-texto', `${m.ramUsadaGB} GB de ${m.ramTotalGB} GB · Fonte da medição: ${m.fonteRam || '–'}`);
+  set('p-cpu-fonte', `Fonte da medição: ${m.fonteCpu || '–'}`);
+  set('nucleos-fonte', `Fonte da medição: ${m.fonteCpu || '–'}`);
+  set('geral-fonte', `Fonte da medição: ${m.fonteCpu || '–'}`);
+  set('diagnostico-coletor', m.coletorOk
+    ? 'Coletor de métricas funcionando: total pela soma do tempo de CPU dos processos, a fórmula do Gerenciador de Tarefas.'
+    : m.coletorDegradado
+      ? `Coletor funcionando com fonte alternativa (não é o número do Gerenciador de Tarefas).${m.diagnosticoColetor ? ' Motivo registrado: ' + m.diagnosticoColetor + '.' : ''} Detalhes no arquivo diagnostico-metricas.log, na pasta de dados do programa.`
+      : `Coletor de métricas indisponível — mostrando medição aproximada.${m.diagnosticoColetor ? ' Motivo registrado: ' + m.diagnosticoColetor + '.' : ''} Detalhes no arquivo diagnostico-metricas.log, na pasta de dados do programa.`);
   atualizarBarra('p-cpu-barra', m.cpu);
   atualizarBarra('p-ram-barra', m.ramPct);
-  if (m.cpu >= 90) { if (!cpuAltaDesde) cpuAltaDesde = Date.now(); }
+  if (m.cpu >= 90 && m.coletorOk) { if (!cpuAltaDesde) cpuAltaDesde = Date.now(); }
   else cpuAltaDesde = null;
   atualizarAlertas();
   if (abaAtual === 'processador') {
     const nuc = document.getElementById('nucleos');
-    if (nuc && Array.isArray(m.nucleos)) nuc.innerHTML = m.nucleos.map((v, i) =>
-      `<div class="nucleo">Núcleo ${i + 1}<b>${v}%</b>${barra(v)}</div>`).join('');
+    if (nuc && Array.isArray(m.nucleos) && m.nucleos.length) {
+      nuc.innerHTML = m.nucleos.map((v, i) =>
+        `<div class="nucleo">Núcleo ${i + 1}<b>${v}%</b>${barra(v)}</div>`).join('');
+    } else if (nuc) {
+      // v2.0.7: sem fonte confiavel por nucleo, declarar em vez de
+      // mostrar 100% falso de nucleo estacionado.
+      nuc.innerHTML = `<div class="nucleo">Total agora<b>${m.cpu}%</b>${barra(m.cpu)}</div>`
+        + '<div class="detalhe" style="grid-column:1/-1">Uso por núcleo indisponível: o Windows não expõe uma leitura por núcleo confiável neste PC (núcleo dormindo marcava 100% falso). O total acima é pela soma do tempo de CPU dos processos, a fórmula do Gerenciador de Tarefas.</div>';
+    }
   }
   if (abaAtual === 'geral') desenharGraficos();
 }
@@ -1476,6 +1535,12 @@ function aplicarMetricasExtra(m) {
   set('p-down', m.downloadMbps == null ? '–' : m.downloadMbps + ' Mbps');
   set('p-up', m.uploadMbps == null ? '–' : m.uploadMbps + ' Mbps');
   set('p-temp', m.temperaturaCpuC == null ? 'não disponível' : m.temperaturaCpuC + ' °C');
+  if (m.gpuPct != null) historicoMonitor.gpu.push(m.gpuPct);
+  if (m.downloadMbps != null) historicoMonitor.redeDown.push(m.downloadMbps);
+  if (m.uploadMbps != null) historicoMonitor.redeUp.push(m.uploadMbps);
+  if (m.temperaturaCpuC != null) historicoMonitor.tempCpu.push(m.temperaturaCpuC);
+  Object.values(historicoMonitor).forEach(h => { while (h.length > 120) h.shift(); });
+  desenharMonitoramento();
   if ('midia' in m) mostrarMidia(m.midia);
 }
 window.pc.aoReceberMetricas(aplicarMetricas);
@@ -1489,6 +1554,7 @@ async function carregar() {
     if (!d || d.erro) throw new Error((d && d.erro) || 'A coleta não retornou dados.');
     dados = d;
     renderizar(d);
+    carregarAvancado();
   } catch (e) {
     $('#conteudo').innerHTML = `<div class="carregando">${esc(e.message)}<br><br><button class="botao" id="btn-tentar-de-novo">Tentar de novo</button></div>`;
     document.getElementById('btn-tentar-de-novo').addEventListener('click', carregar);
@@ -1496,3 +1562,255 @@ async function carregar() {
 }
 aplicarTema();
 carregar();
+
+/* ===== v3: hardware avançado, sensores, monitoramento, rede,
+   diagnóstico inteligente e relatórios ===== */
+function rotuloChave(k) {
+  return String(k).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ')
+    .replace(/^./, c => c.toUpperCase());
+}
+function valorTexto(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'boolean') return v ? 'Sim' : 'Não';
+  if (Array.isArray(v)) {
+    // Lista de objetos vira pares legíveis (paresDeObjeto), nunca JSON cru.
+    if (!v.length || v.some(x => x && typeof x === 'object')) return null;
+    return v.map(x => String(x)).join('; ');
+  }
+  if (typeof v === 'object') return null;
+  return String(v);
+}
+function paresDeObjeto(obj, prefixo = '', nivel = 0) {
+  const pares = [];
+  if (!obj || typeof obj !== 'object' || nivel > 2) return pares;
+  for (const [k, v] of Object.entries(obj)) {
+    if (['disponivel', 'erro', 'ok'].includes(k)) continue;
+    const rotulo = prefixo ? prefixo + ' · ' + rotuloChave(k) : rotuloChave(k);
+    const texto = valorTexto(v);
+    if (texto !== null) pares.push([rotulo, esc(texto)]);
+    else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      pares.push(...paresDeObjeto(v, rotulo, nivel + 1));
+    } else if (Array.isArray(v)) {
+      v.slice(0, 30).forEach((item, i) => {
+        const t = valorTexto(item);
+        if (t !== null) pares.push([rotulo + ' ' + (i + 1), esc(t)]);
+        else pares.push(...paresDeObjeto(item, rotulo + ' ' + (i + 1), nivel + 1));
+      });
+    }
+  }
+  return pares.slice(0, 160);
+}
+function cartaoAvancado(titulo, dadosSecao) {
+  if (!dadosSecao) return `<div class="cartao componente"><h3>${esc(titulo)}</h3><div class="vazio">${avancadoErro ? 'Não disponível nesta coleta.' : 'Coletando…'}</div></div>`;
+  if (dadosSecao.disponivel === false || dadosSecao.ok === false) {
+    return `<div class="cartao componente"><h3>${esc(titulo)}</h3><div class="vazio">Não disponível nesta coleta${dadosSecao.erro ? ': ' + esc(dadosSecao.erro) : ''}. Nenhum valor foi inventado.</div></div>`;
+  }
+  const pares = paresDeObjeto(dadosSecao);
+  return `<div class="cartao componente"><h3>${esc(titulo)}</h3>${pares.length ? spec(pares) : '<div class="vazio">Sem dados retornados por esta fonte.</div>'}</div>`;
+}
+function cartaoTesteRede(resultado) {
+  if (!resultado) return '';
+  if (resultado.disponivel === false || resultado.erro) {
+    return `<div class="cartao componente"><h3>Teste de conectividade</h3><div class="vazio">Não foi possível testar${resultado.erro ? ': ' + esc(resultado.erro) : ''}.</div></div>`;
+  }
+  const alvos = Array.isArray(resultado.alvos) ? resultado.alvos : [];
+  const pares = [];
+  if (resultado.testadoEm) pares.push(['Testado em', esc(resultado.testadoEm)]);
+  for (const a of alvos) {
+    const estado = a.ok ? '✅ Respondendo' : '❌ Sem resposta';
+    const latencia = a.latenciaMs == null ? '–' : String(a.latenciaMs).replace('.', ',') + ' ms';
+    const perda = a.perdaPct == null ? '–' : a.perdaPct + '%';
+    pares.push([esc(a.nome || 'Alvo'),
+      `${estado} · alvo ${esc(a.alvo || 'não identificado')} · latência ${latencia} · perda ${perda}` +
+      (a.erro ? ' · ' + esc(a.erro) : '')]);
+  }
+  return `<div class="cartao componente"><h3>Teste de conectividade</h3>${pares.length ? spec(pares) : '<div class="vazio">Sem alvos retornados.</div>'}</div>`;
+}
+function secoesAvancadas() {
+  if (!avancado) return {};
+  if (avancado.secoes) return avancado.secoes;
+  return { cpu: avancado.processador, gpu: avancado.gpus,
+    memoria: avancado.memoria, armazenamento: avancado.discos,
+    placaMae: avancado.placaMaeEBios, bateria: avancado.bateria,
+    windows: avancado.windows, rede: avancado.rede,
+    sensores: avancado.sensores, refrigeracao: avancado.sensores };
+}
+function sensoresLista() {
+  const sec = secoesAvancadas();
+  const sensores = sec.sensores || {};
+  const dados = sensores.dados || sensores;
+  const monitor = dados.monitorHardware?.dados || dados.monitorHardware || {};
+  const lista = monitor.sensores || dados.lista || dados.sensores || dados.itens || [];
+  const unidades = { Temperature:'°C', Fan:'RPM', Voltage:'V', Power:'W', Load:'%', Clock:'MHz', Data:'GB', SmallData:'MB', Flow:'L/h', Control:'%', Level:'%' };
+  return (Array.isArray(lista) ? lista : []).map(s => ({ ...s,
+    unidade: s.unidade || unidades[s.tipo] || '', fonte: monitor.fonte || 'monitor de hardware' }));
+}
+function secoesV3(d, av) {
+  const sec = secoesAvancadas();
+  const admin = avancado ? (avancado.admin === true || avancado.administrador?.dados?.administrador === true || avancado.administrador?.administrador === true || avancado.administrador?.ehAdministrador === true || sec.admin === true) : null;
+  const avisoAdmin = admin === false
+    ? `<div class="alerta" style="display:block">Você está sem privilégio de administrador. Sensores, SMART e alguns eventos podem ficar indisponíveis. <button class="botao secundario" id="btn-admin" style="margin-left:8px">Reabrir como administrador</button></div>`
+    : admin === true ? '<div class="detalhe" style="margin-bottom:12px">✅ Executando como administrador: coleta completa liberada.</div>' : '';
+  const erro = avancadoErro ? `<div class="alerta" style="display:block">Coleta avançada: ${esc(avancadoErro)}</div>` : '';
+  const hardware = `<section class="secao${abaAtual === 'hardware' ? ' ativa' : ''}" id="aba-hardware">
+    <h1>Hardware</h1><div class="descricao">Coleta técnica detalhada, somente leitura. Sensor ou dado ausente aparece como não disponível — nunca como número inventado.</div>
+    ${avisoAdmin}${erro}
+    ${cartaoAvancado('Processador detalhado', sec.cpu || sec.processador)}
+    ${cartaoAvancado('Placa de vídeo detalhada', sec.gpu || sec.video)}
+    ${cartaoAvancado('Memória detalhada', sec.memoria || sec.ram)}
+    ${cartaoAvancado('Armazenamento e SMART', sec.armazenamento || sec.discos)}
+    ${cartaoAvancado('Placa-mãe e BIOS/UEFI', sec.placaMae || sec.motherboard)}
+    ${cartaoAvancado('Refrigeração e ventoinhas', sec.refrigeracao || sec.cooling)}
+    ${cartaoAvancado('Bateria', sec.bateria)}
+  </section>`;
+  const sensores = sensoresLista();
+  const temperaturas = `<section class="secao${abaAtual === 'temperaturas' ? ' ativa' : ''}" id="aba-temperaturas">
+    <h1>Temperaturas e sensores</h1><div class="descricao">Leituras reais de sensores quando o hardware e as fontes permitem (LibreHardwareMonitor/OpenHardwareMonitor em execução, nvidia-smi, SMART e zona térmica declarada como zona).</div>
+    ${avisoAdmin}${erro}
+    ${sensores.length ? `<div class="grade">${sensores.map(s => `<div class="cartao"><h3>${esc(s.tipo || s.categoria || 'Sensor')}</h3><div class="sensor">${esc(s.valor ?? s.value ?? '–')} <small>${esc(s.unidade || s.unit || '')}</small></div>${detalhe(esc(s.nome || s.name || '') + (s.hardware ? ' · ' + esc(s.hardware) : '') + (s.fonte ? '<br>Fonte: ' + esc(s.fonte) : ''))}</div>`).join('')}</div>`
+      : '<div class="cartao"><div class="vazio">Nenhum sensor de temperatura foi exposto nesta coleta. Para CPU/GPU reais, abra o LibreHardwareMonitor como administrador e atualize a coleta, ou reabra este programa como administrador. A zona térmica ACPI, quando existe, não é a temperatura do processador.</div></div>'}
+    ${cartaoAvancado('Sensores (detalhe da coleta)', sec.sensores)}
+  </section>`;
+  const monitoramento = `<section class="secao${abaAtual === 'monitoramento' ? ' ativa' : ''}" id="aba-monitoramento">
+    <h1>Monitoramento</h1><div class="descricao">Histórico recente enquanto o programa está aberto (últimas amostras). CPU pela soma dos processos e RAM sem cache modificado, como aprovado.</div>
+    <div class="grade-2">
+      ${[['CPU (%)','mon-cpu'],['RAM (%)','mon-ram'],['GPU (%)','mon-gpu'],['Rede — download (Mbps)','mon-down'],['Rede — upload (Mbps)','mon-up'],['Temperatura CPU/zona (°C)','mon-temp']]
+        .map(([t,id]) => `<div class="cartao"><h3>${t}</h3><canvas class="grafico" id="${id}"></canvas><div class="detalhe" id="${id}-atual">–</div></div>`).join('')}
+    </div>
+  </section>`;
+  const rede = `<section class="secao${abaAtual === 'rede' ? ' ativa' : ''}" id="aba-rede">
+    <h1>Rede</h1><div class="descricao">Adaptadores, endereços, gateway, DNS, DHCP e Wi-Fi. IP/MAC aparecem só neste computador e no relatório que você gerar.</div>
+    <div class="acoes"><button class="botao" id="btn-teste-rede">Testar conectividade e latência</button></div>
+    <div id="resultado-rede">${testeRede ? cartaoTesteRede(testeRede) : ''}</div>
+    ${cartaoAvancado('Rede detalhada', sec.rede)}
+  </section>`;
+  const relatorios = `<section class="secao${abaAtual === 'relatorios' ? ' ativa' : ''}" id="aba-relatorios">
+    <h1>Relatórios</h1><div class="descricao">Relatório técnico completo com hardware, Windows, temperaturas, discos, memória, rede, problemas e recomendações. Você escolhe onde salvar; nada é enviado.</div>
+    <div class="acoes">
+      <button class="botao" data-relatorio="pdf">Exportar PDF</button>
+      <button class="botao secundario" data-relatorio="html">Exportar HTML</button>
+      <button class="botao secundario" data-relatorio="txt">Exportar TXT</button>
+      <button class="botao secundario" data-relatorio="json">Exportar JSON</button>
+    </div>
+    <div class="detalhe" id="relatorio-status"></div>
+    ${cartaoAvancado('Windows detalhado', sec.windows || sec.sistema)}
+  </section>`;
+  return hardware + temperaturas + monitoramento + rede + relatorios;
+}
+function desenharGraficoGenerico(id, historico, cor, maximo) {
+  const c = document.getElementById(id);
+  if (!c || !c.offsetParent || historico.length < 2) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h) return;
+  c.width = w * dpr; c.height = h * dpr;
+  const ctx = c.getContext('2d'); ctx.scale(dpr, dpr);
+  const max = maximo || Math.max(10, ...historico) * 1.15;
+  ctx.strokeStyle = 'rgba(87,182,255,.18)';
+  [0.25,0.5,0.75].forEach(f => { ctx.beginPath(); ctx.moveTo(0,h*f); ctx.lineTo(w,h*f); ctx.stroke(); });
+  ctx.beginPath();
+  historico.forEach((v,i) => {
+    const x = w - (historico.length - 1 - i) * (w / 119);
+    const y = h - (Math.min(v,max)/max)*(h-6)-3;
+    if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+  });
+  ctx.strokeStyle = cor; ctx.lineWidth = 2; ctx.stroke();
+  const atual = document.getElementById(id + '-atual');
+  if (atual) atual.textContent = 'Atual: ' + historico[historico.length-1];
+}
+function desenharMonitoramento() {
+  if (abaAtual !== 'monitoramento') return;
+  desenharGraficoGenerico('mon-cpu', historicoMonitor.cpu, '#57b6ff', 100);
+  desenharGraficoGenerico('mon-ram', historicoMonitor.ram, '#2fd67a', 100);
+  desenharGraficoGenerico('mon-gpu', historicoMonitor.gpu, '#c084fc', 100);
+  desenharGraficoGenerico('mon-down', historicoMonitor.redeDown, '#ffc233');
+  desenharGraficoGenerico('mon-up', historicoMonitor.redeUp, '#ff9a3d');
+  desenharGraficoGenerico('mon-temp', historicoMonitor.tempCpu, '#ff5470', 110);
+}
+async function carregarAvancado() {
+  try {
+    const r = await window.pc.coletarAvancado();
+    if (r && r.ok) { avancado = r.dados; avancadoErro = null; }
+    else { avancadoErro = (r && r.erro) || 'indisponível'; }
+  } catch (e) { avancadoErro = e.message; }
+  if (dados) renderizar(dados);
+}
+function montarColetaRelatorio(d, av) {
+  const sec = secoesAvancadas();
+  const dadosSecao = (x) => (x && x.dados) || x || null;
+  return { ...d, coletadoEm: new Date().toISOString(), basico: d, avancado,
+    hardware: { cpu: dadosSecao(sec.cpu), gpu: dadosSecao(sec.gpu),
+      memoria: dadosSecao(sec.memoria), discos: dadosSecao(sec.armazenamento),
+      placaMae: dadosSecao(sec.placaMae), bateria: dadosSecao(sec.bateria) },
+    windows: dadosSecao(sec.windows), redeAvancada: dadosSecao(sec.rede),
+    sensores: dadosSecao(sec.sensores),
+    metricas: { ...(ultimaMetrica || {}), ...(ultimaMetricaExtra || {}),
+      cpuPct: ultimaMetrica?.cpu, ramPct: ultimaMetrica?.ramPct,
+      temperaturaCpuC: ultimaMetricaExtra?.temperaturaCpuC },
+    problemas: av ? av.problemas : [] };
+}
+function ligarSecoesV3(d, av) {
+  const btnAdmin = document.getElementById('btn-admin');
+  if (btnAdmin) btnAdmin.addEventListener('click', async () => {
+    if (!confirm('Reabrir o Analisador como administrador? O Windows vai pedir confirmação. Nada será alterado no computador.')) return;
+    const r = await window.pc.reabrirAdmin();
+    if (r && !r.ok) alert(r.erro || 'Não consegui reabrir como administrador.');
+  });
+  const btnRede = document.getElementById('btn-teste-rede');
+  if (btnRede) btnRede.addEventListener('click', async () => {
+    btnRede.disabled = true; btnRede.textContent = 'Testando…';
+    try {
+      const r = await window.pc.testarRede();
+      testeRede = r && r.ok ? r.dados : { disponivel: false, erro: (r && r.erro) || 'falhou' };
+    } catch (e) { testeRede = { disponivel: false, erro: e.message }; }
+    renderizar(d);
+  });
+  document.querySelectorAll('[data-relatorio]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const formato = btn.dataset.relatorio;
+      const status = document.getElementById('relatorio-status');
+      try {
+        const coleta = montarColetaRelatorio(d, av);
+        const diag = window.DiagnosticoInteligente;
+        let conteudo;
+        if (diag && diag.gerarRelatorio) {
+          conteudo = diag.gerarRelatorio(coleta, formato === 'pdf' ? 'html' : formato);
+          if (conteudo && typeof conteudo === 'object') {
+            conteudo = conteudo[formato === 'pdf' ? 'html' : formato] || JSON.stringify(conteudo, null, 2);
+          }
+        } else if (formato === 'json') conteudo = JSON.stringify(coleta, null, 2);
+        else if (formato === 'html' || formato === 'pdf') {
+          conteudo = '<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>Relatório técnico</title><body><pre>'
+            + esc(gerarRelatorio(d, av)) + '</pre></body></html>';
+        } else conteudo = gerarRelatorio(d, av);
+        const r = await window.pc.exportarRelatorioFormato(formato, String(conteudo));
+        if (status) status.textContent = r && r.ok ? 'Relatório salvo em: ' + r.caminho
+          : (r && r.erro) || 'Exportação cancelada.';
+      } catch (e) { if (status) status.textContent = 'Não consegui exportar: ' + e.message; }
+    });
+  });
+}
+function diagnosticosInteligentesHtml(d, av) {
+  const diag = window.DiagnosticoInteligente;
+  if (!diag) return '';
+  try {
+    const coleta = montarColetaRelatorio(d, av);
+    const resultado = diag.diagnosticar ? diag.diagnosticar(coleta)
+      : diag.analisar ? diag.analisar(coleta) : null;
+    const lista = Array.isArray(resultado) ? resultado
+      : (resultado && (resultado.diagnosticos || resultado.problemas)) || [];
+    if (!lista.length) return '<div class="detalhe" style="margin-top:14px">Diagnóstico inteligente avançado: nenhum problema adicional com evidência suficiente nesta coleta.</div>';
+    const rotulo = { critico:'Crítico', alto:'Alto', medio:'Médio', baixo:'Baixo', informativo:'Informativo', atencao:'Atenção', info:'Informação' };
+    return '<h2 style="font-size:18px;margin:22px 0 12px">Diagnóstico inteligente avançado</h2>' + lista.map(p => `
+      <div class="problema ${p.gravidade === 'critico' || p.gravidade === 'alto' ? 'critico' : p.gravidade === 'medio' || p.gravidade === 'atencao' ? 'atencao' : 'info'}">
+        <div class="icone">⚕</div><div>
+          <h4>${esc(p.nome || p.titulo || 'Diagnóstico')} <span class="selo azul">${esc(rotulo[p.gravidade] || p.gravidade || '')}</span></h4>
+          ${p.componente ? `<p><b>Componente:</b> ${esc(p.componente)}</p>` : ''}
+          ${(p.evidencias || []).length ? `<p><b>Evidências:</b> ${esc(p.evidencias.join('; '))}</p>` : ''}
+          ${p.causaProvavel ? `<p><b>Causa provável:</b> ${esc(p.causaProvavel)}</p>` : ''}
+          ${p.recomendacao || p.sugestao ? `<p><b>Recomendação:</b> ${esc(p.recomendacao || p.sugestao)}</p>` : ''}
+          ${p.confianca ? `<p><b>Confiança:</b> ${esc(p.confianca)}</p>` : ''}
+        </div>
+      </div>`).join('');
+  } catch { return ''; }
+}

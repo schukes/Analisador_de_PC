@@ -1,12 +1,14 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, session, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, session, screen, clipboard } = require('electron');
 const { execFile, spawn } = require('child_process');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { criarMedidorCpu } = require('./cpu-uso');
-const { validarLeituraCpuWindows, criarSuavizadorCpuWindows } = require('./cpu-windows');
+const { validarLeituraCpuWindows, criarSuavizadorCpuWindows,
+  criarCalculadorCpuProcessos, extrairRamBruta, calcularRamUsada,
+  FONTE_CPU_PRINCIPAL } = require('./cpu-windows');
 const { criarMediana, criarMediaMovel } = require('./suavizacao');
 
 let win = null;
@@ -15,10 +17,12 @@ let saindo = false;
 let timerMetricas = null;
 let timerExtra = null;
 const medidorCpu = criarMedidorCpu({ janelaMs: 3000 });
-// Suavização das outras métricas ao vivo (v2.0.1): RAM e temperatura
+// Suavização das outras métricas ao vivo (v2.0.1): temperatura
 // por mediana de poucas amostras; GPU por média móvel. Tira o tremido
 // da amostragem sem mascarar mudança de verdade.
-const ramMediana = criarMediana(5);
+// v2.0.8: RAM saiu da mediana - ela misturava a reserva
+// os.freemem() com o contador e segurava valor velho/alto; vale
+// a última amostra do coletor, como no Gerenciador.
 const gpuMediaMovel = criarMediaMovel(0.6);
 const tempMediana = criarMediana(3);
 let redeAnterior = null;
@@ -27,9 +31,48 @@ let redeAnterior = null;
 // persistente. Os tempos brutos de os.cpus() distorciam com nucleo
 // estacionado/turbo no Ryzen (89% mostrado em uso leve real de ~28%).
 let coletorCpu = null;
-let leituraCpuWindows = null; // { quando, media, porNucleo }
+let leituraCpuWindows = null; // { quando, media, porNucleo, fonteCpu, fonteRam }
 let reiniciosColetorCpu = 0;
+let ultimoErroColetor = null; // texto curto, sem dado pessoal
+let arquivoColetorTemp = null;
+let vigiaColetor = null;
+let timerReinicioColetor = null;
+let divergenciaNucleosRegistrada = false;
+
+/* v2.0.4: log simples do coletor de metricas, para diagnosticar no
+   PC real se a fonte principal nao rodar. Sem dado pessoal: so
+   etapa, mensagem de erro limpa e fonte usada. Fica na pasta de
+   dados do programa (userData) como diagnostico-metricas.log. */
+let ultimoDiagnostico = { texto: '', quando: 0 };
+function registrarDiagnostico(texto) {
+  // Erro repetido a cada segundo nao inunda nem apaga o historico.
+  const chave = String(texto).slice(0, 200);
+  if (chave === ultimoDiagnostico.texto
+      && Date.now() - ultimoDiagnostico.quando < 60000) return;
+  ultimoDiagnostico = { texto: chave, quando: Date.now() };
+  try {
+    const destino = path.join(app.getPath('userData'), 'diagnostico-metricas.log');
+    try {
+      const st = fs.statSync(destino);
+      if (st.size > 200 * 1024) fs.writeFileSync(destino, '', 'utf8');
+    } catch {}
+    const limpo = String(texto)
+      .replace(/[A-Za-z]:\\[^\s'"]*/g, '[caminho]')
+      .replace(/\s+/g, ' ').trim().slice(0, 400);
+    fs.appendFileSync(destino,
+      new Date().toISOString() + ' ' + limpo + '\n', 'utf8');
+  } catch {}
+}
 const suavizadorCpu = criarSuavizadorCpuWindows();
+// v2.0.7: total pela soma do tempo de CPU dos processos, formula
+// do Gerenciador atual (ver cpu-windows.js). Por nucleo nao ha
+// fonte confiavel: o contador de ocio de nucleo estacionado crava
+// em 100%, entao a tela declara indisponivel.
+const calculadorCpuProcessos = criarCalculadorCpuProcessos();
+let memoriaContador = null; // { quando, bytes, fonteRam, diagnosticoRam }
+let ultimaConsultaMs = null;
+let ultimoIntervaloMs = null;
+let ultimaAmostraProcessos = null; // delta/processos p/ diagnostico
 let extraRodando = false;
 let timerSalvarLimites = null;
 
@@ -103,7 +146,8 @@ function executarPowerShell(nome, opcoes = {}) {
       argumentos = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', arquivoTemp];
     }
-    execFile('powershell.exe', argumentos,
+    execFile(path.join(process.env.SystemRoot || 'C:\\Windows',
+        'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), argumentos,
       {
         timeout: opcoes.timeout || 30000,
         maxBuffer: opcoes.maxBuffer || 4 * 1024 * 1024,
@@ -122,8 +166,10 @@ function executarPowerShell(nome, opcoes = {}) {
 function usoCpu() {
   // Fonte principal no Windows: contador do Gerenciador de Tarefas,
   // se a leitura estiver fresca (coletor a cada ~1 s).
-  if (leituraCpuWindows && Date.now() - leituraCpuWindows.quando <= 6000) {
-    return { media: leituraCpuWindows.media, porNucleo: leituraCpuWindows.porNucleo };
+  if (leituraCpuWindows && Date.now() - leituraCpuWindows.quando <= 15000) {
+    return { media: leituraCpuWindows.media,
+      porNucleo: Array.isArray(leituraCpuWindows.porNucleo)
+        ? leituraCpuWindows.porNucleo : null };
   }
   // Reserva (fora do Windows ou coletor indisponivel): tempos de
   // os.cpus() pelo tempo real decorrido numa janela de ~3 s.
@@ -134,20 +180,47 @@ function usoCpu() {
 }
 
 function iniciarColetorCpu() {
-  if (process.platform !== 'win32' || coletorCpu) return;
+  if (process.platform !== 'win32' || coletorCpu || saindo) return;
   let conteudo;
-  try { conteudo = lerScript('cpu-coletor.ps1'); } catch { return; }
-  const codificado = codificarScript(conteudo);
-  if (codificado.length > 30000) return;
+  try { conteudo = lerScript('cpu-coletor.ps1'); }
+  catch (e) {
+    ultimoErroColetor = 'não consegui ler o script do coletor';
+    registrarDiagnostico('erro etapa=script mensagem=' + (e && e.message));
+    return;
+  }
+  /* v2.0.4: script gravado em arquivo temporario e executado com
+     -File (o powershell.exe nao le de dentro do app.asar; o caminho
+     codificado anterior nao deixava rastro quando falhava). O
+     arquivo fica enquanto o coletor roda e e apagado ao parar. */
+  try {
+    arquivoColetorTemp = path.join(os.tmpdir(),
+      'analisador-coletor-' + crypto.randomBytes(12).toString('hex') + '.ps1');
+    fs.writeFileSync(arquivoColetorTemp, conteudo, 'utf8');
+  } catch (e) {
+    ultimoErroColetor = 'não consegui gravar o script do coletor';
+    registrarDiagnostico('erro etapa=arquivo-temporario mensagem=' + (e && e.message));
+    arquivoColetorTemp = null;
+    return;
+  }
   let filho;
   try {
-    filho = spawn('powershell.exe',
+    filho = spawn(path.join(process.env.SystemRoot || 'C:\\Windows',
+        'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-EncodedCommand', codificado],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-  } catch { return; }
+        '-File', arquivoColetorTemp],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    ultimoErroColetor = 'não consegui iniciar o coletor';
+    registrarDiagnostico('erro etapa=spawn mensagem=' + (e && e.message));
+    return;
+  }
   coletorCpu = filho;
+  registrarDiagnostico('coletor iniciado (tentativa ' + (reiniciosColetorCpu + 1) + ')');
   let resto = '';
+  let ultimaAmostra = Date.now();
+  let ultimoSinal = Date.now();
+  const inicioColetor = Date.now();
+  let primeiraAmostraRegistrada = false;
   filho.stdout.setEncoding('utf8');
   filho.stdout.on('data', (trecho) => {
     resto += trecho;
@@ -157,67 +230,212 @@ function iniciarColetorCpu() {
       resto = resto.slice(corte + 1);
       if (!linha) continue;
       let bruto;
-      try { bruto = JSON.parse(linha); } catch { continue; }
-      const leitura = validarLeituraCpuWindows(bruto, os.cpus().length);
-      if (!leitura) continue;
+      try { bruto = JSON.parse(linha); }
+      catch { registrarDiagnostico('linha nao-JSON do coletor: ' + linha); continue; }
+      if (bruto && bruto.tipo === 'erro') {
+        ultimoErroColetor = String(bruto.etapa || 'coletor') + ': '
+          + String(bruto.mensagem || 'erro desconhecido');
+        registrarDiagnostico('erro etapa=' + bruto.etapa
+          + ' mensagem=' + bruto.mensagem);
+        continue;
+      }
+      if (bruto && bruto.tipo === 'status') {
+        ultimoSinal = Date.now();
+        if (bruto.etapa === 'inicio') {
+          registrarDiagnostico('status etapa=inicio mensagem=' + bruto.mensagem);
+        }
+        continue;
+      }
+      let leitura;
+      if (bruto && bruto.tipo === 'amostra-processos') {
+        // RAM vale ja na primeira amostra; CPU so com a janela cheia.
+        const ram = extrairRamBruta(bruto);
+        if (ram) {
+          memoriaContador = { quando: Date.now(),
+            bytes: ram.memoriaDisponivelBytes,
+            modificadoBytes: ram.modificadoBytes,
+            fonteRam: ram.fonteRam,
+            diagnosticoRam: ram.diagnosticoRam };
+        }
+        if (Number.isFinite(Number(bruto.consultaMs))) {
+          ultimaConsultaMs = Math.round(Number(bruto.consultaMs));
+        }
+        leitura = calculadorCpuProcessos.registrar(bruto);
+        if (!leitura) { ultimoSinal = Date.now(); continue; }
+        ultimoIntervaloMs = leitura.intervaloMs;
+        ultimaAmostraProcessos = {
+          deltaCpuSegundos: leitura.deltaCpuSegundos,
+          processosContados: leitura.processosContados,
+          processosIgnorados: leitura.processosIgnorados,
+          processadoresLogicos: leitura.processadoresLogicos,
+        };
+      } else {
+        leitura = validarLeituraCpuWindows(bruto, os.cpus().length);
+      }
+      if (!leitura) {
+        registrarDiagnostico('amostra invalida descartada: ' + linha);
+        continue;
+      }
+      if (Array.isArray(leitura.porNucleo)
+          && leitura.porNucleo.length !== os.cpus().length
+          && !divergenciaNucleosRegistrada) {
+        divergenciaNucleosRegistrada = true;
+        registrarDiagnostico('nucleos do coletor=' + leitura.porNucleo.length
+          + ' nucleos do sistema=' + os.cpus().length);
+      }
       const suave = suavizadorCpu.registrar(leitura);
       if (suave) {
         leituraCpuWindows = {
           quando: Date.now(), ...suave,
           memoriaDisponivelBytes: leitura.memoriaDisponivelBytes,
+          modificadoBytes: leitura.modificadoBytes,
+          diagnosticoRam: leitura.diagnosticoRam || null,
+          fonteCpu: leitura.fonteCpu, fonteRam: leitura.fonteRam,
+          nucleosDisponiveis: leitura.nucleosDisponiveis !== false
+            && Array.isArray(leitura.porNucleo),
         };
+        ultimaAmostra = Date.now();
+        ultimoSinal = Date.now();
+        if (!primeiraAmostraRegistrada) {
+          primeiraAmostraRegistrada = true;
+          registrarDiagnostico('primeira amostra fonte=' + leitura.fonteCpu
+            + ' tempo=' + leitura.media + '% utilidade='
+            + (leitura.utilidadeTotal === null ? 'sem' : leitura.utilidadeTotal + '%')
+            + ' consultaMs=' + (leitura.consultaMs === null ? 'sem' : leitura.consultaMs));
+        }
+        if (leitura.memoriaDisponivelBytes && leitura.fonteCpu === FONTE_CPU_PRINCIPAL) {
+          ultimoErroColetor = null;
+        }
       }
       reiniciosColetorCpu = 0;
     }
     if (resto.length > 65536) resto = '';
   });
-  filho.on('error', () => {});
-  filho.on('exit', () => {
+  filho.stderr.setEncoding('utf8');
+  filho.stderr.on('data', (trecho) => {
+    registrarDiagnostico('stderr do coletor: ' + trecho);
+  });
+  /* Vigia: sem amostra valida por 20 s, mata e reinicia registrando. */
+  vigiaColetor = setInterval(() => {
+    if (coletorCpu !== filho) { clearInterval(vigiaColetor); return; }
+    // A primeira consulta formatada pode demorar muito num Windows
+    // com muitos provedores de contador; nao matar o coletor antes
+    // de 120 s sem sinal nenhum. Depois que amostras fluem, 25 s
+    // sem amostra valida reinicia.
+    const semSinal = Date.now() - ultimoSinal > 120000;
+    const semAmostra = primeiraAmostraRegistrada
+      && Date.now() - ultimaAmostra > 25000;
+    if (semSinal || semAmostra) {
+      ultimoErroColetor = 'coletor sem amostra válida há muito tempo';
+      registrarDiagnostico('vigia: reiniciando (semSinal=' + semSinal
+        + ' semAmostra=' + semAmostra + ' idadeMs='
+        + (Date.now() - inicioColetor) + ')');
+      try { filho.kill(); } catch {}
+    }
+  }, 5000);
+  filho.on('error', (e) => {
+    ultimoErroColetor = 'erro ao executar o coletor';
+    registrarDiagnostico('erro etapa=processo mensagem=' + (e && e.message));
+  });
+  filho.on('exit', (codigo) => {
+    if (vigiaColetor) { clearInterval(vigiaColetor); vigiaColetor = null; }
+    if (arquivoColetorTemp) {
+      try { fs.unlinkSync(arquivoColetorTemp); } catch {}
+      arquivoColetorTemp = null;
+    }
     if (coletorCpu === filho) coletorCpu = null;
     leituraCpuWindows = null;
-    suavizadorCpu.reiniciar();
-    // Reinicia poucas vezes; se o coletor nao vingar, fica a reserva.
-    if (!saindo && reiniciosColetorCpu < 5) {
+    suavizadorCpu.reiniciar(); calculadorCpuProcessos.reiniciar();
+    registrarDiagnostico('coletor encerrou codigo=' + codigo);
+    if (!saindo && reiniciosColetorCpu < 10) {
       reiniciosColetorCpu += 1;
-      setTimeout(iniciarColetorCpu, 3000 * reiniciosColetorCpu);
+      timerReinicioColetor = setTimeout(iniciarColetorCpu, Math.min(30000, 3000 * reiniciosColetorCpu));
+    } else if (!saindo) {
+      ultimoErroColetor = ultimoErroColetor
+        || 'coletor não vingou após várias tentativas';
     }
   });
 }
 
 function pararColetorCpu() {
+  if (timerReinicioColetor) { clearTimeout(timerReinicioColetor); timerReinicioColetor = null; }
+  if (vigiaColetor) { clearInterval(vigiaColetor); vigiaColetor = null; }
+  if (arquivoColetorTemp) {
+    try { fs.unlinkSync(arquivoColetorTemp); } catch {}
+    arquivoColetorTemp = null;
+  }
   if (coletorCpu) {
     const filho = coletorCpu;
     coletorCpu = null;
     try { filho.kill(); } catch {}
   }
   leituraCpuWindows = null;
+  calculadorCpuProcessos.reiniciar();
 }
 
 function metricas() {
   const total = os.totalmem();
-  // os.freemem() no Windows é a memória DISPONÍVEL (livre + cache que o
-  // Windows libera na hora), igual ao "em uso" do Gerenciador de Tarefas:
-  // cache não conta como uso. A mediana de 5 amostras de 1 s tira a
-  // oscilação pequena da amostragem sem esconder mudança real.
-  // v2.0.2: disponivel pelo contador do Windows (o mesmo do
-  // Gerenciador) quando o coletor esta fresco; a fonte anterior
-  // contava ~2 GB a mais no PC real. Reserva: os.freemem().
-  const disponivelContador = (leituraCpuWindows
-    && Date.now() - leituraCpuWindows.quando <= 6000
-    && Number.isFinite(leituraCpuWindows.memoriaDisponivelBytes)
-    && leituraCpuWindows.memoriaDisponivelBytes > 0
-    && leituraCpuWindows.memoriaDisponivelBytes <= total)
-    ? leituraCpuWindows.memoriaDisponivelBytes : null;
-  const usadaBruta = Math.max(0,
-    total - (disponivelContador !== null ? disponivelContador : os.freemem()));
-  const usada = ramMediana.registrar(usadaBruta) ?? usadaBruta;
+  // total = utilizavel (ullTotalPhys): ja vem sem a reserva de
+  // hardware, entao a reserva nao entra no usado. No PC real,
+  // 31,9 GB de 32 GB instalados (reserva ~0,1 GB).
+  // v2.0.8: disponivel pela soma das listas do Windows
+  // (livre+zero+standby, em bytes) da ultima amostra do
+  // coletor, SEM mediana (ver cpu-windows.js). Reserva, so se
+  // o coletor nao estiver fresco: os.freemem() (ullAvailPhys),
+  // declarada como aproximada.
+  // v2.0.9: a consulta de RAM do coletor e a cada 10 s, entao
+  // o frescor aceito e 25 s (duas consultas perdidas ainda
+  // valem; depois disso cai para a reserva declarada).
+  const ramFresca = (memoriaContador
+    && Date.now() - memoriaContador.quando <= 25000)
+    ? memoriaContador : null;
+  const ramDaLeitura = (!ramFresca && leituraCpuWindows
+    && Date.now() - leituraCpuWindows.quando <= 15000
+    && leituraCpuWindows.memoriaDisponivelBytes)
+    ? { bytes: leituraCpuWindows.memoriaDisponivelBytes,
+        modificadoBytes: leituraCpuWindows.modificadoBytes,
+        fonteRam: leituraCpuWindows.fonteRam,
+        diagnosticoRam: leituraCpuWindows.diagnosticoRam }
+    : null;
+  const ramColetor = ramFresca || ramDaLeitura;
+  const ramCalc = calcularRamUsada(total,
+    ramColetor ? { memoriaDisponivelBytes: ramColetor.bytes,
+      modificadoBytes: ramColetor.modificadoBytes,
+      fonteRam: ramColetor.fonteRam } : null,
+    os.freemem()) || { usadaBytes: 0, disponivelBytes: total,
+      pct: 0, fonteRam: 'medição aproximada (coletor indisponível)',
+      usandoContador: false };
+  const usada = ramCalc.usadaBytes;
   const cpu = usoCpu();
+  const coletorFresco = !!(leituraCpuWindows
+    && Date.now() - leituraCpuWindows.quando <= 15000);
+  const fontePrincipal = coletorFresco
+    && leituraCpuWindows.fonteCpu === FONTE_CPU_PRINCIPAL;
   return {
+    fonteCpu: coletorFresco
+      ? (leituraCpuWindows.fonteCpu || 'fonte não declarada pelo coletor')
+      : 'medição aproximada (coletor indisponível)',
+    fonteRam: ramCalc.fonteRam,
+    ramDiagnostico: {
+      ...(ramColetor && ramColetor.diagnosticoRam
+        ? ramColetor.diagnosticoRam : {}),
+      totalBytes: total,
+      disponivelEscolhidoBytes: ramCalc.disponivelBytes,
+      usadaExibidaBytes: ramCalc.usadaBytes,
+      usadaComModificadoBytes: ramCalc.usadaComModificadoBytes,
+      modificadoExcluidoBytes: ramCalc.modificadoBytes,
+      usandoContador: ramCalc.usandoContador,
+      freememBytes: os.freemem(),
+    },
+    coletorOk: fontePrincipal,
+    coletorDegradado: coletorFresco && !fontePrincipal,
+    diagnosticoColetor: fontePrincipal ? null : ultimoErroColetor,
     cpu: cpu.media,
     nucleos: cpu.porNucleo,
+    nucleosDisponiveis: Array.isArray(cpu.porNucleo),
     ramTotalGB: +(total / 1073741824).toFixed(1),
     ramUsadaGB: +(usada / 1073741824).toFixed(1),
-    ramPct: total > 0 ? Math.round(100 * usada / total) : 0,
+    ramPct: ramCalc.pct,
     uptimeHoras: +(os.uptime() / 3600).toFixed(1),
   };
 }
@@ -227,10 +445,23 @@ async function metricasExtra() {
   if (!win.isVisible() || win.isMinimized()) { redeAnterior = null; return; }
   extraRodando = true;
   try {
-    const { erro, stdout } = await executarPowerShell('metricas-extra.ps1', { timeout: 20000 });
-    if (erro || !win || win.isDestroyed()) return;
+    const { erro, stdout, stderr } = await executarPowerShell('metricas-extra.ps1', { timeout: 20000 });
+    if (!win || win.isDestroyed()) return;
+    if (erro) {
+      registrarDiagnostico('erro etapa=metricas-extra mensagem='
+        + detalheErro(erro, stderr));
+      redeAnterior = null;
+      win.webContents.send('metricas-extra',
+        { gpuPct: null, downloadMbps: null, uploadMbps: null,
+          temperaturaCpuC: null, erroColeta: true });
+      return;
+    }
     let m;
-    try { m = JSON.parse(stdout.trim()); } catch { return; }
+    try { m = JSON.parse(stdout.trim()); }
+    catch {
+      registrarDiagnostico('erro etapa=metricas-extra mensagem=resposta invalida');
+      return;
+    }
     const agora = Date.now();
     let downloadMbps = null, uploadMbps = null;
     const recebido = Number(m.redeRecebidoBytes);
@@ -374,6 +605,180 @@ function canal(nome, fn) {
 const ACOES_PERMITIDAS = ['midia-play', 'midia-proxima', 'midia-anterior'];
 
 canal('coletar', coletar);
+canal('copiar-diagnostico', () => {
+  const m = metricas();
+  // v2.0.8: crus de RAM no diagnostico visivel - da para ver
+  // se a soma das listas diverge do Available e quanto e o
+  // modificado, sem depender de print do Gerenciador.
+  const rd = m.ramDiagnostico || {};
+  const mbTxt = (bytes) => (Number.isFinite(Number(bytes))
+      && bytes !== null && bytes !== undefined)
+    ? Math.round(Number(bytes) / 1048576) + ' MB' : 'sem';
+  const reservaHardwareBytes = (Number.isFinite(Number(rd.instaladaBytes))
+      && Number.isFinite(Number(rd.totalVisivelBytes))
+      && rd.instaladaBytes !== null && rd.totalVisivelBytes !== null)
+    ? Number(rd.instaladaBytes) - Number(rd.totalVisivelBytes) : null;
+  const linhasRam = [
+    'RAM crus: total utilizavel (os.totalmem) ' + mbTxt(rd.totalBytes)
+      + ' | total visivel (Win32_OperatingSystem) '
+      + mbTxt(rd.totalVisivelBytes)
+      + ' | instalada (soma dos pentes) ' + mbTxt(rd.instaladaBytes)
+      + ' | reserva de hardware ' + mbTxt(reservaHardwareBytes),
+    'RAM crus: AvailableMBytes '
+      + (Number.isFinite(Number(rd.availableMBytes))
+          && rd.availableMBytes !== null
+        ? Math.round(Number(rd.availableMBytes)) + ' MB' : 'sem')
+      + ' | AvailableBytes ' + mbTxt(rd.availableBytes)
+      + ' | soma das listas (livre+zero+standby) '
+      + mbTxt(rd.somaListasBytes)
+      + ' | diferenca soma-Available '
+      + mbTxt(rd.diferencaSomaMenosAvailableBytes),
+    'RAM crus: livre+zero ' + mbTxt(rd.livreZeroBytes)
+      + ' | standby core ' + mbTxt(rd.standbyCoreBytes)
+      + ' | standby normal ' + mbTxt(rd.standbyNormalBytes)
+      + ' | standby reserva ' + mbTxt(rd.standbyReserveBytes)
+      + ' | modificado (fora do disponivel) '
+      + mbTxt(rd.modificadoBytes),
+    'RAM crus: disponivel escolhido '
+      + mbTxt(rd.disponivelEscolhidoBytes)
+      + ' | fonte: ' + m.fonteRam
+      + ' | reserva os.freemem() ' + mbTxt(rd.freememBytes),
+    // v2.0.9: os dois numeros lado a lado - o exibido (uso
+    // ativo, sem o modificado) e o estilo Gerenciador
+    // (total - disponivel, com o modificado dentro).
+    'RAM crus: exibida (sem o modificado) '
+      + mbTxt(rd.usadaExibidaBytes)
+      + ' | estilo Gerenciador (total-disponivel) '
+      + mbTxt(rd.usadaComModificadoBytes)
+      + ' | modificado excluido da exibicao '
+      + mbTxt(rd.modificadoExcluidoBytes),
+  ];
+  let log = '';
+  try {
+    const destino = path.join(app.getPath('userData'), 'diagnostico-metricas.log');
+    log = fs.readFileSync(destino, 'utf8').trim().split('\n').slice(-30).join('\n');
+  } catch {}
+  const texto = [
+    'Diagnostico Analisador de PC v' + app.getVersion(),
+    'Fonte CPU: ' + m.fonteCpu,
+    'Fonte RAM: ' + m.fonteRam,
+    'CPU exibida: ' + m.cpu + '% | RAM exibida: ' + m.ramUsadaGB
+      + ' GB de ' + m.ramTotalGB + ' GB (' + m.ramPct + '%)',
+    'Coletor ok: ' + m.coletorOk + ' | degradado: ' + m.coletorDegradado,
+    'Ultimo erro do coletor: ' + (ultimoErroColetor || 'nenhum'),
+    'Consulta do coletor: ' + (ultimaConsultaMs === null ? 'sem' : ultimaConsultaMs + ' ms')
+      + ' | janela da amostra: ' + (ultimoIntervaloMs === null ? 'sem' : ultimoIntervaloMs + ' ms'),
+    'Nucleos ao vivo: ' + (m.nucleosDisponiveis
+      ? m.nucleos.join('/') + '%'
+      : 'indisponiveis (sem fonte confiavel por nucleo; total pela soma dos processos)'),
+    ultimaAmostraProcessos
+      ? 'Soma dos processos: delta ' + ultimaAmostraProcessos.deltaCpuSegundos
+        + ' s de CPU na janela | processos contados: '
+        + ultimaAmostraProcessos.processosContados + ' | ignorados: '
+        + ultimaAmostraProcessos.processosIgnorados
+        + ' | processadores logicos: ' + ultimaAmostraProcessos.processadoresLogicos
+      : 'Soma dos processos: sem amostra ainda',
+    ...linhasRam,
+    '--- diagnostico-metricas.log (ultimas linhas) ---',
+    log || '(log vazio)',
+  ].join('\n');
+  // v2.0.7: copiar pelo processo principal (o navigator.clipboard
+  // da pagina falhou no PC real, com as permissoes negadas). Se
+  // mesmo assim falhar, a tela mostra o texto selecionavel.
+  let copiado = false;
+  try { clipboard.writeText(texto); copiado = true; } catch {}
+  return { ok: true, texto, copiado };
+});
+
+/* ===== v3: coleta avançada, rede, relatórios e administrador =====
+   Tudo somente leitura. Teste de rede e reabrir elevado só por
+   clique explícito do usuário; nenhum comando vem da interface. */
+let cacheAvancado = null;
+canal('coletar-avancado', async () => {
+  if (process.platform !== 'win32') {
+    return { ok: false, disponivel: false,
+      erro: 'Coleta avançada disponível somente no Windows.',
+      admin: false, secoes: {} };
+  }
+  const { erro, stdout, stderr } = await executarPowerShell(
+    'diagnostico-avancado.ps1', { timeout: 180000, maxBuffer: 32 * 1024 * 1024 });
+  if (erro) return { ok: false, disponivel: false,
+    erro: 'Falha na coleta avançada' + detalheErro(erro, stderr) + '.' };
+  try {
+    const dados = JSON.parse(stdout.trim());
+    cacheAvancado = dados;
+    return { ok: true, dados };
+  } catch {
+    return { ok: false, disponivel: false,
+      erro: 'Resposta da coleta avançada não reconhecida' + detalheErro(null, stderr) + '.' };
+  }
+});
+canal('testar-rede', async () => {
+  if (process.platform !== 'win32') return { ok: false, erro: 'Disponível somente no Windows.' };
+  const { erro, stdout, stderr } = await executarPowerShell('teste-rede.ps1', {
+    timeout: 60000, maxBuffer: 2 * 1024 * 1024 });
+  if (erro) return { ok: false, erro: 'Falha no teste de rede' + detalheErro(erro, stderr) + '.' };
+  try { return { ok: true, dados: JSON.parse(stdout.trim()) }; }
+  catch { return { ok: false, erro: 'Resposta do teste de rede não reconhecida.' }; }
+});
+canal('exportar-relatorio-formato', async (formato, conteudo) => {
+  const formatos = {
+    txt: { ext: 'txt', nome: 'Texto' },
+    html: { ext: 'html', nome: 'Página HTML' },
+    json: { ext: 'json', nome: 'JSON' },
+    pdf: { ext: 'pdf', nome: 'PDF' },
+  };
+  const f = formatos[formato];
+  if (!f || typeof conteudo !== 'string' || conteudo.length > 8 * 1024 * 1024) {
+    return { ok: false, erro: 'Relatório inválido.' };
+  }
+  const r = await dialog.showSaveDialog(win, {
+    title: 'Exportar relatório técnico',
+    defaultPath: 'relatorio-tecnico-pc.' + f.ext,
+    filters: [{ name: f.nome, extensions: [f.ext] }],
+  });
+  if (r.canceled || !r.filePath) return { ok: false, cancelado: true };
+  try {
+    if (formato !== 'pdf') {
+      fs.writeFileSync(r.filePath, conteudo, 'utf8');
+    } else {
+      // PDF a partir do HTML do relatório, em janela oculta e isolada.
+      const tempHtml = path.join(app.getPath('userData'),
+        'relatorio-' + crypto.randomBytes(8).toString('hex') + '.html');
+      fs.writeFileSync(tempHtml, conteudo, 'utf8');
+      const janelaPdf = new BrowserWindow({ show: false,
+        webPreferences: { sandbox: true, contextIsolation: true,
+          nodeIntegration: false } });
+      try {
+        janelaPdf.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        await janelaPdf.loadFile(tempHtml);
+        const pdf = await janelaPdf.webContents.printToPDF({
+          printBackground: true, pageSize: 'A4',
+          margins: { marginType: 'default' } });
+        fs.writeFileSync(r.filePath, pdf);
+      } finally {
+        janelaPdf.destroy();
+        try { fs.unlinkSync(tempHtml); } catch {}
+      }
+    }
+    return { ok: true, caminho: r.filePath };
+  } catch (e) {
+    return { ok: false, erro: 'Não consegui salvar: ' + e.message };
+  }
+});
+canal('reabrir-admin', async () => {
+  if (process.platform !== 'win32') return { ok: false, erro: 'Disponível somente no Windows.' };
+  // Elevação só por clique explícito. O caminho do executável é
+  // passado por variável de ambiente, nunca montado em comando livre.
+  const { erro, stderr } = await executarPowerShell('reabrir-admin.ps1', {
+    timeout: 30000, env: { ANALISADOR_EXE: process.execPath } });
+  if (erro) return { ok: false,
+    erro: 'Não consegui reabrir como administrador' + detalheErro(erro, stderr) + '.' };
+  saindo = true;
+  setTimeout(() => app.quit(), 400);
+  return { ok: true };
+});
+
 canal('exportar-relatorio', async (texto) => {
   if (typeof texto !== 'string' || texto.length > 2 * 1024 * 1024) {
     return { ok: false, erro: 'Relatório inválido.' };
@@ -540,7 +945,7 @@ function criarJanela() {
 
   // Menu de contexto padrão nos campos de texto (colar/copiar/recortar).
   // O Electron não traz esse menu pronto: sem isto, o botão direito nas
-  // notas/buscas não faz nada — foi o que o Tiago relatou.
+  // notas/buscas não faz nada — foi o que o usuário relatou.
   win.webContents.on('context-menu', (_evento, params) => {
     const menu = montarMenuContexto(params);
     if (menu) menu.popup({ window: win });
@@ -569,7 +974,7 @@ function criarJanela() {
   win.on('leave-full-screen', guardarLimites);
 
   win.webContents.on('did-finish-load', () => {
-    medidorCpu.reiniciar(); ramMediana.reiniciar();
+    medidorCpu.reiniciar();
     gpuMediaMovel.reiniciar(); tempMediana.reiniciar(); redeAnterior = null;
     if (timerMetricas) clearInterval(timerMetricas);
     if (timerExtra) clearInterval(timerExtra);
@@ -578,7 +983,7 @@ function criarJanela() {
       if (win && !win.isDestroyed()) win.webContents.send('metricas', metricas());
     }, 1000);
     metricasExtra();
-    timerExtra = setInterval(metricasExtra, 10000);
+    timerExtra = setInterval(metricasExtra, 20000);
     if (!app.isPackaged) modoPrint();
   });
 

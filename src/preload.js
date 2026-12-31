@@ -5,6 +5,11 @@ const { contextBridge, ipcRenderer } = require('electron');
    avançar), janela e métricas. Sem clipboard nem atalhos. */
 contextBridge.exposeInMainWorld('pc', {
   coletar: () => ipcRenderer.invoke('coletar'),
+  coletarAvancado: () => ipcRenderer.invoke('coletar-avancado'),
+  testarRede: () => ipcRenderer.invoke('testar-rede'),
+  exportarRelatorioFormato: (formato, conteudo) => ipcRenderer.invoke('exportar-relatorio-formato', formato, conteudo),
+  reabrirAdmin: () => ipcRenderer.invoke('reabrir-admin'),
+  copiarDiagnostico: () => ipcRenderer.invoke('copiar-diagnostico'),
   exportarRelatorio: (texto) => ipcRenderer.invoke('exportar-relatorio', texto),
   aoReceberMetricas: (cb) => ipcRenderer.on('metricas', (_e, m) => cb(m)),
   aoReceberMetricasExtra: (cb) => ipcRenderer.on('metricas-extra', (_e, m) => cb(m)),
